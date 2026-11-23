@@ -152,6 +152,10 @@ final class AccessibilityService: @unchecked Sendable {
         var overflowButtonFrame: CGRect?
         /// True while the user has the system overflow spread out (»).
         var overflowIsExpanded = false
+        /// Left edge of the first drawn item right of NBar. Unlike NBar's own
+        /// frame it does not move when NBar changes width, so it is a stable
+        /// limit for how wide NBar may get.
+        var rightNeighborMinX: CGFloat?
     }
 
     private static let menuBarAgentBundleID = "com.apple.MenuBarAgent"
@@ -190,7 +194,7 @@ final class AccessibilityService: @unchecked Sendable {
     /// On macOS 27, MenuBarAgent draws every status item. An app's own window
     /// frames go stale, so positions are read from MenuBarAgent's AX tree:
     /// one container per item, each nesting the owning app's element.
-    func menuBarGeometry(ownedBy pid: pid_t, minimumX: CGFloat) -> MenuBarGeometry {
+    func menuBarGeometry(ownedBy pid: pid_t, minimumX: CGFloat, maximumX: CGFloat) -> MenuBarGeometry {
         var geometry = MenuBarGeometry()
         guard isTrusted else { return geometry }
 
@@ -208,7 +212,12 @@ final class AccessibilityService: @unchecked Sendable {
                 var overflowExpanded = false
 
                 for child in children(of: window) {
-                    guard let frame = frame(of: child) else { continue }
+                    // Only the main display's menu bar strip is relevant.
+                    guard
+                        let frame = frame(of: child),
+                        frame.minY < 60,
+                        frame.maxX <= maximumX + 4
+                    else { continue }
                     let nested = children(of: child)
                     let role = stringAttribute(child, kAXRoleAttribute as String)
                     if role == (kAXButtonRole as String) && nested.isEmpty {
@@ -241,6 +250,14 @@ final class AccessibilityService: @unchecked Sendable {
                         overflowFrames: overflowFrames,
                         minimumX: minimumX
                     )
+                    if let itemFrame = geometry.itemFrame {
+                        geometry.rightNeighborMinX = Self.rightNeighborMinX(
+                            of: itemFrame,
+                            ownedBy: pid,
+                            containers: containers,
+                            overflowFrames: overflowFrames
+                        )
+                    }
                 }
 
                 if geometry.itemFrame != nil, geometry.overflowButtonFrame != nil {
@@ -276,6 +293,27 @@ final class AccessibilityService: @unchecked Sendable {
         return nil
     }
 
+    /// The nearest drawn item that starts at or right of NBar's right edge.
+    /// Items stacked in the overflow overlap each other and are skipped.
+    private static func rightNeighborMinX(
+        of itemFrame: CGRect,
+        ownedBy pid: pid_t,
+        containers: [(frame: CGRect, owner: pid_t?)],
+        overflowFrames: [CGRect]
+    ) -> CGFloat? {
+        containers.enumerated()
+            .filter { index, container in
+                let frame = container.frame
+                guard container.owner != pid, frame.width > 1, frame.minX >= itemFrame.maxX - 6 else { return false }
+                if overflowFrames.contains(where: { $0.intersection(frame).width > 4 }) { return false }
+                return !containers.enumerated().contains { otherIndex, other in
+                    otherIndex != index && other.frame.intersection(frame).width > 6
+                }
+            }
+            .map { $0.element.frame.minX }
+            .min()
+    }
+
     private func frame(of element: AXUIElement) -> CGRect? {
         guard
             let positionValue = attribute(element, kAXPositionAttribute as String),
@@ -285,11 +323,14 @@ final class AccessibilityService: @unchecked Sendable {
         else {
             return nil
         }
+        // The type IDs were checked above, so these casts cannot fail.
+        let positionAX = positionValue as! AXValue
+        let sizeAX = sizeValue as! AXValue
         var position = CGPoint.zero
         var size = CGSize.zero
         guard
-            AXValueGetValue(unsafeBitCast(positionValue, to: AXValue.self), .cgPoint, &position),
-            AXValueGetValue(unsafeBitCast(sizeValue, to: AXValue.self), .cgSize, &size)
+            AXValueGetValue(positionAX, .cgPoint, &position),
+            AXValueGetValue(sizeAX, .cgSize, &size)
         else {
             return nil
         }
@@ -343,7 +384,8 @@ final class AccessibilityService: @unchecked Sendable {
     private func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
         guard let value = attribute(element, name) else { return nil }
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return unsafeBitCast(value, to: AXUIElement.self)
+        // The type ID was checked above, so this cast cannot fail.
+        return (value as! AXUIElement)
     }
 
     private func stringAttribute(_ element: AXUIElement, _ name: String) -> String? {

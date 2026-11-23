@@ -69,6 +69,17 @@ check(AccessibilityService.isExpandedOverflowDescription("隐藏菜单栏项目"
 check(!AccessibilityService.isExpandedOverflowDescription("Show Hidden Menu Bar Items"), "detects the collapsed overflow")
 check(!AccessibilityService.isExpandedOverflowDescription(nil), "treats a missing label as collapsed")
 
+print("Collapsing never runs away")
+check(
+    MenuBarHider.targetLength(rightEdgeX: 1028, boundaryX: 848, regionWidth: 664) == 116,
+    "measures to the right neighbor"
+)
+check(
+    MenuBarHider.targetLength(rightEdgeX: 2190, boundaryX: 848, regionWidth: 664) == 600,
+    "is capped at the region right of the notch (the 1278-point bug)"
+)
+check(MenuBarHider.maximumLength(regionWidth: 664) == 600, "the cap leaves room for «")
+
 print("Collapsing geometry")
 check(MenuBarHider.concealingLength(itemMaxX: 1146, boundaryX: 848) == 234, "fills the space right of the notch")
 check(MenuBarHider.concealingLength(itemMaxX: 1028, boundaryX: 848) == 116, "matches the width measured on a 14-inch MacBook Pro")
