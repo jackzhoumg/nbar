@@ -1,0 +1,109 @@
+name: Release
+
+# Pushing a tag such as v1.2.0 builds, optionally signs and notarizes, and
+# publishes a GitHub release. It then updates Casks/nbar.rb on main so
+# `brew upgrade` picks up the new version.
+#
+# Optional secrets for a notarized build (without them the build is ad-hoc
+# signed and macOS asks the user to confirm on first launch):
+#   DEVELOPER_ID_P12_BASE64   Developer ID Application certificate, .p12, base64
+#   DEVELOPER_ID_P12_PASSWORD Password of that .p12
+#   APPLE_ID                  Apple ID used for notarization
+#   APPLE_TEAM_ID             Team ID
+#   APPLE_APP_PASSWORD        App-specific password for that Apple ID
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    env:
+      HAS_SIGNING: ${{ secrets.DEVELOPER_ID_P12_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Logic checks
+        run: make check
+
+      - name: Import signing certificate
+        if: env.HAS_SIGNING == 'true'
+        env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -o '"Developer ID Application[^"]*"' | head -1 | tr -d '"')
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Build universal app
+        env:
+          UNIVERSAL: "1"
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/build-app.sh
+
+      - name: Package
+        run: scripts/package-dmg.sh
+
+      - name: Notarize
+        if: env.HAS_SIGNING == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for file in "build/NBar-$VERSION.dmg" "build/NBar-$VERSION.zip"; do
+            xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" --wait
+          done
+          xcrun stapler staple "build/NBar-$VERSION.dmg"
+          # A zip cannot be stapled; staple the app and re-zip it instead.
+          xcrun stapler staple build/NBar.app
+          rm "build/NBar-$VERSION.zip"
+          ditto -c -k --keepParent build/NBar.app "build/NBar-$VERSION.zip"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd build
+          shasum -a 256 "NBar-$VERSION.dmg" "NBar-$VERSION.zip" > SHA256SUMS.txt
+          NOTES=$(awk -v v="## $VERSION" '$0 ~ "^## " { if (found) exit; if (index($0, v) == 1) { found = 1; next } } found' ../CHANGELOG.md)
+          [ -n "$NOTES" ] || NOTES="NBar $VERSION"
+          gh release create "$GITHUB_REF_NAME" "NBar-$VERSION.dmg" "NBar-$VERSION.zip" SHA256SUMS.txt \
+            --title "NBar $VERSION" --notes "$NOTES" --verify-tag
+
+      - name: Update Homebrew cask
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          SHA=$(shasum -a 256 "build/NBar-$VERSION.zip" | cut -d' ' -f1)
+          git fetch origin main
+          git checkout main
+          sed -i '' -E "s/^  version \".*\"/  version \"$VERSION\"/" Casks/nbar.rb
+          sed -i '' -E "s/^  sha256 .*/  sha256 \"$SHA\"/" Casks/nbar.rb
+          if git diff --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Update Homebrew cask to $VERSION"
+          git push origin main

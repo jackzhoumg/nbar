@@ -1,0 +1,87 @@
+name: CI
+
+# Every push and pull request is checked and packaged. Pushes to main also
+# refresh the "nightly" prerelease, so the latest build is always one click
+# away without signing in to GitHub.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Logic checks
+        run: make check
+
+      - name: Build universal app
+        env:
+          UNIVERSAL: "1"
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/build-app.sh
+
+      - name: Verify bundle
+        run: |
+          codesign --verify --strict build/NBar.app
+          lipo -info build/NBar.app/Contents/MacOS/NBar
+          plutil -lint build/NBar.app/Contents/Info.plist
+
+      - name: Package
+        run: scripts/package-dmg.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NBar-${{ github.sha }}
+          path: |
+            build/NBar-*.dmg
+            build/NBar-*.zip
+          if-no-files-found: error
+
+  nightly:
+    name: Publish nightly
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: NBar-${{ github.sha }}
+          path: dist
+
+      - name: Replace the nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          for file in NBar-*; do
+            mv "$file" "${file/NBar-*./NBar-nightly.}"
+          done
+          shasum -a 256 NBar-nightly.* > SHA256SUMS.txt
+          gh release delete nightly --yes --cleanup-tag || true
+          gh release create nightly NBar-nightly.* SHA256SUMS.txt \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Nightly build" \
+            --notes "Built automatically from \`${GITHUB_SHA::7}\` on main. Not notarized unless signing secrets are configured; see the README if macOS blocks it."
