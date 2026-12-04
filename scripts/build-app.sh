@@ -65,8 +65,13 @@ if [[ "$SIGN_IDENTITY" == "-" && -f "$SELF_SIGNED_KEYCHAIN" ]]; then
   # A stable identity from scripts/setup-signing.sh keeps the Accessibility
   # permission across rebuilds.
   security unlock-keychain -p "$(cat "$SELF_SIGNED_DIR/keychain-password")" "$SELF_SIGNED_KEYCHAIN"
-  echo "==> Signing (NBar Self-Signed)"
-  codesign --force --sign "NBar Self-Signed" --keychain "$SELF_SIGNED_KEYCHAIN" \
+  # Look the identity up by its SHA-1 hash: a self-signed certificate is not
+  # trusted, and some codesign versions refuse to match it by name.
+  IDENTITY_HASH=$(security find-identity -p codesigning "$SELF_SIGNED_KEYCHAIN" \
+    | awk '/NBar Self-Signed/ { print $2; exit }')
+  [[ -n "$IDENTITY_HASH" ]] || { security find-identity "$SELF_SIGNED_KEYCHAIN" >&2; echo "No NBar Self-Signed identity" >&2; exit 1; }
+  echo "==> Signing (NBar Self-Signed, $IDENTITY_HASH)"
+  codesign --force --sign "$IDENTITY_HASH" --keychain "$SELF_SIGNED_KEYCHAIN" \
     --identifier "$BUNDLE_ID" "$APP"
   codesign --verify --strict "$APP"
   echo "$APP"
