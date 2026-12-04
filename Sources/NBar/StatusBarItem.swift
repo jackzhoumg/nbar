@@ -8,6 +8,9 @@ struct StatusBarItem: Identifiable {
     let title: String
     let subtitle: String
     let icon: NSImage
+    /// Position among the owner's status items, as Accessibility lists them.
+    /// Used to find the item in MenuBarAgent's layout.
+    var ownerItemIndex: Int = 0
 
     func matches(_ query: String) -> Bool {
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)

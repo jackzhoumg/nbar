@@ -69,6 +69,81 @@ check(AccessibilityService.isExpandedOverflowDescription("隐藏菜单栏项目"
 check(!AccessibilityService.isExpandedOverflowDescription("Show Hidden Menu Bar Items"), "detects the collapsed overflow")
 check(!AccessibilityService.isExpandedOverflowDescription(nil), "treats a missing label as collapsed")
 
+print("Reading a display's menu bar")
+// Laid out like the built-in display on a 14-inch MacBook Pro: two items
+// stacked in the overflow, «, then NBar, then the input source.
+let nbarPID: pid_t = 100
+let layout = MenuBarSnapshot(
+    raw: [
+        (owner: 1, frame: CGRect(x: 856, y: 0, width: 38, height: 33)),
+        (owner: 2, frame: CGRect(x: 858, y: 0, width: 36, height: 33)),
+        (owner: nbarPID, frame: CGRect(x: 902, y: 0, width: 146, height: 33)),
+        (owner: 3, frame: CGRect(x: 1048, y: 0, width: 116, height: 33))
+    ],
+    overflowFrames: [CGRect(x: 877, y: 1, width: 17.5, height: 31)],
+    overflowIsExpanded: false
+)
+check(layout.drawnFrames(ownedBy: 1).isEmpty && layout.drawnFrames(ownedBy: 2).isEmpty, "stacked items in the overflow are not drawn")
+check(layout.drawnFrame(ownedBy: nbarPID, minimumX: 848)?.minX == 902, "finds NBar's widened item")
+check(
+    layout.rightNeighborMinX(of: CGRect(x: 902, y: 0, width: 146, height: 33), excluding: nbarPID) == 1048,
+    "finds the item right of NBar"
+)
+check(
+    layout.isShownRightOf(CGRect(x: 902, y: 0, width: 146, height: 33), itemAt: 0, ownedBy: 3),
+    "an item right of NBar stays visible"
+)
+check(
+    !layout.isShownRightOf(CGRect(x: 902, y: 0, width: 146, height: 33), itemAt: 0, ownedBy: 1),
+    "an item left of NBar is collapsed"
+)
+let external = CGRect(x: 1512, y: -418, width: 2560, height: 1440)
+check(MenuBarSnapshot.isInMenuBarStrip(CGRect(x: 3462, y: -418, width: 146, height: 30), of: external), "accepts items on an external display's menu bar")
+check(
+    !MenuBarSnapshot.isInMenuBarStrip(CGRect(x: 902, y: 0, width: 146, height: 33), of: external),
+    "ignores items on another display"
+)
+
+print("Displays")
+let builtIn = MenuBarDisplay(id: 1, bounds: CGRect(x: 0, y: 0, width: 1512, height: 982), notchMaxX: 848.5)
+let monitor = MenuBarDisplay(id: 2, bounds: external, notchMaxX: nil)
+check(builtIn.statusAreaMinX(appMenusWidth: 569) == 848.5, "a notched display's status area starts at the notch")
+check(monitor.statusAreaMinX(appMenusWidth: 569) == 1512 + 569 + 12, "an external display's status area starts after the app menus")
+check(monitor.menuBarStrip.contains(CGPoint(x: 3000, y: -410)), "the menu bar strip follows the display")
+
+print("Right click")
+check(AccessibilityService.actionOrder(preferringShowMenu: false).first == "AXPress", "a left click presses the item")
+check(AccessibilityService.actionOrder(preferringShowMenu: true).first == "AXShowMenu", "a right click asks for the item's menu")
+
+print("Collapsed without widening")
+// Icons kept right of NBar fill the bar; everything left is in the overflow.
+let crowded = MenuBarSnapshot(
+    raw: [
+        (owner: 1, frame: CGRect(x: 856, y: 0, width: 38, height: 33)),
+        (owner: 2, frame: CGRect(x: 858, y: 0, width: 36, height: 33)),
+        (owner: nbarPID, frame: CGRect(x: 911.5, y: 0, width: 38, height: 33)),
+        (owner: 4, frame: CGRect(x: 949.5, y: 0, width: 34, height: 33))
+    ],
+    overflowFrames: [CGRect(x: 886.5, y: 1, width: 17.5, height: 31)],
+    overflowIsExpanded: false
+)
+check(
+    MenuBarHider.everythingLeftIsCollapsed(crowded, nbar: CGRect(x: 911.5, y: 0, width: 38, height: 33), pid: nbarPID),
+    "counts as collapsed when « exists and nothing is drawn left of NBar"
+)
+let leaking = MenuBarSnapshot(
+    raw: [
+        (owner: 1, frame: CGRect(x: 900, y: 0, width: 38, height: 33)),
+        (owner: nbarPID, frame: CGRect(x: 940, y: 0, width: 38, height: 33))
+    ],
+    overflowFrames: [CGRect(x: 870, y: 1, width: 17.5, height: 31)],
+    overflowIsExpanded: false
+)
+check(
+    !MenuBarHider.everythingLeftIsCollapsed(leaking, nbar: CGRect(x: 940, y: 0, width: 38, height: 33), pid: nbarPID),
+    "an icon drawn left of NBar is not collapsed"
+)
+
 print("Collapsing never runs away")
 check(
     MenuBarHider.targetLength(rightEdgeX: 1028, boundaryX: 848, regionWidth: 664) == 116,

@@ -5,6 +5,33 @@ import UniformTypeIdentifiers
 final class AccessibilityService: @unchecked Sendable {
     private let lock = NSLock()
     private var elementsByID: [String: AXUIElement] = [:]
+    /// Small copies of app icons. Full icons hold every size up to 1024
+    /// pixels, which costs megabytes per app for a 22-point row.
+    private var thumbnails: [String: NSImage] = [:]
+
+    private func thumbnail(for application: NSRunningApplication, bundleIdentifier: String) -> NSImage {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = thumbnails[bundleIdentifier] { return cached }
+        let source = application.icon ?? NSWorkspace.shared.icon(for: .application)
+        let size = NSSize(width: 44, height: 44)
+        let image = NSImage(size: NSSize(width: 22, height: 22))
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSGraphicsContext.current?.imageInterpolation = .high
+            source.draw(in: NSRect(origin: .zero, size: size))
+            NSGraphicsContext.restoreGraphicsState()
+            rep.size = NSSize(width: 22, height: 22)
+            image.addRepresentation(rep)
+        }
+        thumbnails[bundleIdentifier] = image
+        return image
+    }
 
     var isTrusted: Bool {
         AXIsProcessTrusted()
@@ -43,10 +70,10 @@ final class AccessibilityService: @unchecked Sendable {
                 ?? "未知应用"
             let bundleIdentifier = application.bundleIdentifier
                 ?? "pid.\(application.processIdentifier)"
-            let icon = application.icon ?? NSWorkspace.shared.icon(for: .application)
+            let icon = thumbnail(for: application, bundleIdentifier: bundleIdentifier)
             var occurrenceByIdentity: [String: Int] = [:]
 
-            for element in candidates {
+            for (itemIndex, element) in candidates.enumerated() {
                 let title = stringAttribute(element, kAXTitleAttribute as String)
                 let description = stringAttribute(element, kAXDescriptionAttribute as String)
                 let help = stringAttribute(element, kAXHelpAttribute as String)
@@ -90,7 +117,8 @@ final class AccessibilityService: @unchecked Sendable {
                     ownerName: ownerName,
                     title: ownerName,
                     subtitle: detail,
-                    icon: icon
+                    icon: icon,
+                    ownerItemIndex: itemIndex
                 ))
                 newElements[id] = element
             }
@@ -106,7 +134,10 @@ final class AccessibilityService: @unchecked Sendable {
         }
     }
 
-    func press(_ item: StatusBarItem) -> Bool {
+    /// Opens an item's menu. A left click prefers `AXPress`; a right click
+    /// prefers `AXShowMenu`, which some apps answer with a different menu,
+    /// as they would for a right click on the icon itself.
+    func press(_ item: StatusBarItem, preferringShowMenu: Bool = false) -> Bool {
         lock.lock()
         let element = elementsByID[item.id]
         lock.unlock()
@@ -114,7 +145,7 @@ final class AccessibilityService: @unchecked Sendable {
         guard let element else { return false }
         AXUIElementSetMessagingTimeout(element, 0.3)
 
-        let preferredActions = [kAXPressAction as String, kAXShowMenuAction as String]
+        let preferredActions = Self.actionOrder(preferringShowMenu: preferringShowMenu)
         let elements = [element] + children(of: element)
 
         for candidate in elements {
@@ -127,6 +158,12 @@ final class AccessibilityService: @unchecked Sendable {
             }
         }
         return false
+    }
+
+    static func actionOrder(preferringShowMenu: Bool) -> [String] {
+        let press = kAXPressAction as String
+        let showMenu = kAXShowMenuAction as String
+        return preferringShowMenu ? [showMenu, press] : [press, showMenu]
     }
 
     /// Battery, Wi-Fi, clock, Control Center, input sources, Siri and
@@ -142,20 +179,6 @@ final class AccessibilityService: @unchecked Sendable {
     /// the owner answers, so the menu is already on screen.
     static func actionResultWasSuccessful(_ result: AXError) -> Bool {
         result == .success || result == .cannotComplete
-    }
-
-    /// What MenuBarAgent is drawing, in AX coordinates (origin top left).
-    struct MenuBarGeometry {
-        /// NBar's own item, or nil when it is overflowed or not drawn.
-        var itemFrame: CGRect?
-        /// MenuBarAgent's « overflow button, or nil when nothing overflows.
-        var overflowButtonFrame: CGRect?
-        /// True while the user has the system overflow spread out (»).
-        var overflowIsExpanded = false
-        /// Left edge of the first drawn item right of NBar. Unlike NBar's own
-        /// frame it does not move when NBar changes width, so it is a stable
-        /// limit for how wide NBar may get.
-        var rightNeighborMinX: CGFloat?
     }
 
     private static let menuBarAgentBundleID = "com.apple.MenuBarAgent"
@@ -188,36 +211,48 @@ final class AccessibilityService: @unchecked Sendable {
         return (true, Self.isExpandedOverflowDescription(description))
     }
 
-    /// Reads where MenuBarAgent draws the item owned by `pid` and the «
-    /// overflow button.
+    /// Width of the frontmost app's menus, measured from the left of the menu
+    /// bar to the right edge of its last menu. Accessibility reports the menus
+    /// on the primary display only; they are the same width on every display.
+    func applicationMenusWidth() -> CGFloat? {
+        guard isTrusted, let owner = NSWorkspace.shared.menuBarOwningApplication else { return nil }
+        let app = AXUIElementCreateApplication(owner.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        guard let bar = elementAttribute(app, kAXMenuBarAttribute as String), let barFrame = frame(of: bar) else {
+            return nil
+        }
+        let maxX = children(of: bar).compactMap { frame(of: $0)?.maxX }.max()
+        return maxX.map { $0 - barFrame.minX }
+    }
+
+    /// Reads what MenuBarAgent draws in the menu bar of the display whose
+    /// bounds (global display coordinates) are `displayBounds`.
     ///
     /// On macOS 27, MenuBarAgent draws every status item. An app's own window
     /// frames go stale, so positions are read from MenuBarAgent's AX tree:
-    /// one container per item, each nesting the owning app's element.
-    func menuBarGeometry(ownedBy pid: pid_t, minimumX: CGFloat, maximumX: CGFloat) -> MenuBarGeometry {
-        var geometry = MenuBarGeometry()
-        guard isTrusted else { return geometry }
+    /// one window per display, one container per item, each container
+    /// nesting the owning app's element.
+    func menuBarSnapshot(on displayBounds: CGRect) -> MenuBarSnapshot {
+        guard isTrusted else { return MenuBarSnapshot() }
 
-        let agents = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent")
-        for agent in agents {
+        for agent in NSRunningApplication.runningApplications(withBundleIdentifier: Self.menuBarAgentBundleID) {
             let agentElement = AXUIElementCreateApplication(agent.processIdentifier)
             AXUIElementSetMessagingTimeout(agentElement, 0.3)
             guard let windows = attribute(agentElement, kAXWindowsAttribute as String) as? [AXUIElement] else {
                 continue
             }
 
+            // MenuBarAgent keeps a window per display and per Space; any one
+            // on the right display has the same layout.
             for window in windows {
-                var containers: [(frame: CGRect, owner: pid_t?)] = []
+                var raw: [(owner: pid_t?, frame: CGRect)] = []
                 var overflowFrames: [CGRect] = []
                 var overflowExpanded = false
 
                 for child in children(of: window) {
-                    // Only the main display's menu bar strip is relevant.
-                    guard
-                        let frame = frame(of: child),
-                        frame.minY < 60,
-                        frame.maxX <= maximumX + 4
-                    else { continue }
+                    guard let frame = frame(of: child), MenuBarSnapshot.isInMenuBarStrip(frame, of: displayBounds) else {
+                        continue
+                    }
                     let nested = children(of: child)
                     let role = stringAttribute(child, kAXRoleAttribute as String)
                     if role == (kAXButtonRole as String) && nested.isEmpty {
@@ -231,87 +266,15 @@ final class AccessibilityService: @unchecked Sendable {
                     }
                     let owner = nested.compactMap(processID(of:)).first { $0 != agent.processIdentifier }
                         ?? processID(of: child)
-                    containers.append((frame, owner))
+                    raw.append((owner == agent.processIdentifier ? nil : owner, frame))
                 }
 
-                if geometry.overflowButtonFrame == nil {
-                    geometry.overflowButtonFrame = overflowFrames.first {
-                        $0.minX >= minimumX - 8 && $0.width > 1 && $0.minY < 60
-                    }
-                    if geometry.overflowButtonFrame != nil {
-                        geometry.overflowIsExpanded = overflowExpanded
-                    }
-                }
-
-                if geometry.itemFrame == nil {
-                    geometry.itemFrame = Self.drawnFrame(
-                        ownedBy: pid,
-                        containers: containers,
-                        overflowFrames: overflowFrames,
-                        minimumX: minimumX
-                    )
-                    if let itemFrame = geometry.itemFrame {
-                        geometry.rightNeighborMinX = Self.rightNeighborMinX(
-                            of: itemFrame,
-                            ownedBy: pid,
-                            containers: containers,
-                            overflowFrames: overflowFrames
-                        )
-                    }
-                }
-
-                if geometry.itemFrame != nil, geometry.overflowButtonFrame != nil {
-                    return geometry
+                if !raw.isEmpty {
+                    return MenuBarSnapshot(raw: raw, overflowFrames: overflowFrames, overflowIsExpanded: overflowExpanded)
                 }
             }
         }
-        return geometry
-    }
-
-    private static func drawnFrame(
-        ownedBy pid: pid_t,
-        containers: [(frame: CGRect, owner: pid_t?)],
-        overflowFrames: [CGRect],
-        minimumX: CGFloat
-    ) -> CGRect? {
-        for (index, container) in containers.enumerated() where container.owner == pid {
-            let frame = container.frame
-            // MenuBarAgent can place the first item a couple of points left
-            // of the notch edge, so allow some slack.
-            guard frame.minX >= minimumX - 8, frame.width > 1 else { continue }
-            let overlapsOverflow = overflowFrames.contains { $0.intersection(frame).width > 4 }
-            // A wide NBar item is the concealing item itself. If « is drawn
-            // on top of it, the item is too wide for the space.
-            if frame.width > 60 { return overlapsOverflow ? nil : frame }
-            let overlapsOther = containers.enumerated().contains { otherIndex, other in
-                otherIndex != index && other.frame.intersection(frame).width > 6
-            }
-            if !overlapsOverflow && !overlapsOther {
-                return frame
-            }
-        }
-        return nil
-    }
-
-    /// The nearest drawn item that starts at or right of NBar's right edge.
-    /// Items stacked in the overflow overlap each other and are skipped.
-    private static func rightNeighborMinX(
-        of itemFrame: CGRect,
-        ownedBy pid: pid_t,
-        containers: [(frame: CGRect, owner: pid_t?)],
-        overflowFrames: [CGRect]
-    ) -> CGFloat? {
-        containers.enumerated()
-            .filter { index, container in
-                let frame = container.frame
-                guard container.owner != pid, frame.width > 1, frame.minX >= itemFrame.maxX - 6 else { return false }
-                if overflowFrames.contains(where: { $0.intersection(frame).width > 4 }) { return false }
-                return !containers.enumerated().contains { otherIndex, other in
-                    otherIndex != index && other.frame.intersection(frame).width > 6
-                }
-            }
-            .map { $0.element.frame.minX }
-            .min()
+        return MenuBarSnapshot()
     }
 
     private func frame(of element: AXUIElement) -> CGRect? {

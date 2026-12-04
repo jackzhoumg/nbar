@@ -50,7 +50,9 @@ final class PanelController: NSObject {
                     let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                     app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
                     let shownAt = self.shownAt,
-                    Date().timeIntervalSince(shownAt) > 0.5
+                    Date().timeIntervalSince(shownAt) > 0.5,
+                    self.model.movingID == nil,
+                    !self.model.isPlacingNBar
                 else { return }
                 self.hide()
             }
@@ -60,8 +62,12 @@ final class PanelController: NSObject {
 
         // Resize the panel when its content changes, keeping the top edge.
         Publishers.CombineLatest4(model.$items, model.$searchText, model.$isAuthorized, model.$hiderState)
+            .combineLatest(model.$keptVisibleIDs)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.updateSize(animated: true) }
+            .sink { [weak self] _ in
+                // Let SwiftUI publish the new values before measuring.
+                DispatchQueue.main.async { self?.updateSize(animated: true) }
+            }
             .store(in: &cancellables)
     }
 
@@ -90,7 +96,12 @@ final class PanelController: NSObject {
         }
 
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.hide() }
+            Task { @MainActor in
+                guard let self else { return }
+                // NBar's own drag in the menu bar is not a click elsewhere.
+                guard self.model.movingID == nil, !self.model.isPlacingNBar else { return }
+                self.hide()
+            }
         }
         onVisibilityChange?(true)
     }
@@ -111,15 +122,21 @@ final class PanelController: NSObject {
     private func preferredHeight() -> CGFloat {
         guard model.isAuthorized else { return PanelMetrics.permissionHeight }
 
-        let pinned = model.filteredPinnedItems.count
-        let others = model.filteredOtherItems.count
-        var list = CGFloat(pinned + others) * PanelMetrics.rowHeight + 12
-        if pinned > 0 { list += PanelMetrics.sectionHeaderHeight * 2 + 4 }
-        list = max(list, PanelMetrics.minimumListHeight)
+        let rowCount: Int
+        var sectionChrome: CGFloat = 6
+        if model.isCollapsing {
+            // Each group shows a drop hint in place of rows when it is empty.
+            let showsHints = model.searchText.isEmpty
+            rowCount = max(model.collapsedRows.count, showsHints ? 1 : 0) + max(model.menuBarRows.count, showsHints ? 1 : 0)
+            sectionChrome += (PanelMetrics.sectionHeaderHeight + 3) * 2
+        } else {
+            rowCount = model.visibleRows.count
+        }
+        let list = max(CGFloat(rowCount) * PanelMetrics.rowHeight + sectionChrome, PanelMetrics.minimumListHeight)
 
-        let hasHint = model.hidesOriginalItems
+        let hasBanner = model.preferences.hidesOriginalItems
             && (model.hiderState == .needsPlacement || model.hiderState == .nothingToHide)
-        let chrome = PanelMetrics.headerHeight + PanelMetrics.footerHeight + (hasHint ? PanelMetrics.hintHeight : 0)
+        let chrome = PanelMetrics.headerHeight + PanelMetrics.footerHeight + (hasBanner ? PanelMetrics.bannerHeight : 0)
         return min(chrome + list, PanelMetrics.maximumHeight)
     }
 
@@ -133,13 +150,20 @@ final class PanelController: NSObject {
     /// Places the panel below the menu bar, under the point that was clicked.
     private func targetFrame(height: CGFloat) -> NSRect {
         let anchor = anchorPoint ?? NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else {
+        // A click in the menu bar sits on the screen's top edge, which
+        // `contains` excludes, so test a point just below it.
+        let probe = NSPoint(x: anchor.x, y: anchor.y - 2)
+        let screen = NSScreen.screens.first { $0.frame.contains(probe) } ?? NSScreen.main
+        guard let screen else {
             return NSRect(x: 0, y: 0, width: PanelMetrics.width, height: height)
         }
+        let visible = screen.visibleFrame
+        // When displays share one Space, a secondary display's menu bar is
+        // not subtracted from its visible frame. Stay below it anyway.
+        let menuBarBottom = min(visible.maxY, screen.frame.maxY - 30)
         let width = PanelMetrics.width
         let x = min(max(anchor.x - width / 2, visible.minX + 8), visible.maxX - width - 8)
-        let y = visible.maxY - height - 6
+        let y = menuBarBottom - height - 6
         return NSRect(x: x.rounded(), y: y, width: width, height: height)
     }
 

@@ -4,13 +4,19 @@ name: Release
 # publishes a GitHub release. It then updates Casks/nbar.rb on main so
 # `brew upgrade` picks up the new version.
 #
-# Optional secrets for a notarized build (without them the build is ad-hoc
-# signed and macOS asks the user to confirm on first launch):
+# Signing, in order of preference:
+#   1. Developer ID + notarization, when these secrets are set (opens without
+#      any warning):
 #   DEVELOPER_ID_P12_BASE64   Developer ID Application certificate, .p12, base64
 #   DEVELOPER_ID_P12_PASSWORD Password of that .p12
 #   APPLE_ID                  Apple ID used for notarization
 #   APPLE_TEAM_ID             Team ID
 #   APPLE_APP_PASSWORD        App-specific password for that Apple ID
+#   2. NBar's self-signed certificate (NBAR_SIGNING_P12_BASE64 and
+#      NBAR_SIGNING_P12_PASSWORD, made by scripts/setup-signing.sh). macOS
+#      asks to confirm the first launch, and keeps the Accessibility
+#      permission across updates.
+#   3. Ad-hoc, when no secret is set.
 
 on:
   push:
@@ -52,6 +58,30 @@ jobs:
           rm "$RUNNER_TEMP/cert.p12"
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -o '"Developer ID Application[^"]*"' | head -1 | tr -d '"')
           echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Import self-signed identity
+        if: env.HAS_SIGNING != 'true'
+        # The same self-signed certificate as local builds, so macOS keeps
+        # NBar's Accessibility permission across updates.
+        env:
+          P12_BASE64: ${{ secrets.NBAR_SIGNING_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.NBAR_SIGNING_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12_BASE64" ]; then
+            echo "No NBAR_SIGNING_P12_BASE64 secret; the build is ad-hoc signed."
+            exit 0
+          fi
+          DIR="$HOME/Library/Application Support/NBar Signing"
+          mkdir -p "$DIR"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/nbar.p12"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          printf '%s' "$KEYCHAIN_PASSWORD" > "$DIR/keychain-password"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$DIR/nbar-signing.keychain-db"
+          security set-keychain-settings "$DIR/nbar-signing.keychain-db"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$DIR/nbar-signing.keychain-db"
+          security import "$RUNNER_TEMP/nbar.p12" -k "$DIR/nbar-signing.keychain-db" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$DIR/nbar-signing.keychain-db" > /dev/null
+          rm "$RUNNER_TEMP/nbar.p12"
 
       - name: Build universal app
         env:

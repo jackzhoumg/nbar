@@ -59,6 +59,20 @@ PLIST="$CONTENTS/Info.plist"
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLIST"
 
+SELF_SIGNED_DIR="$HOME/Library/Application Support/NBar Signing"
+SELF_SIGNED_KEYCHAIN="$SELF_SIGNED_DIR/nbar-signing.keychain-db"
+if [[ "$SIGN_IDENTITY" == "-" && -f "$SELF_SIGNED_KEYCHAIN" ]]; then
+  # A stable identity from scripts/setup-signing.sh keeps the Accessibility
+  # permission across rebuilds.
+  security unlock-keychain -p "$(cat "$SELF_SIGNED_DIR/keychain-password")" "$SELF_SIGNED_KEYCHAIN"
+  echo "==> Signing (NBar Self-Signed)"
+  codesign --force --sign "NBar Self-Signed" --keychain "$SELF_SIGNED_KEYCHAIN" \
+    --identifier "$BUNDLE_ID" "$APP"
+  codesign --verify --strict "$APP"
+  echo "$APP"
+  exit 0
+fi
+
 echo "==> Signing ($SIGN_IDENTITY)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
   codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"

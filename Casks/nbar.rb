@@ -26,9 +26,11 @@ cask "nbar" do
 
   caveats <<~EOS
     NBar needs Accessibility permission to read and open menu bar icons.
-    It walks you through granting it on first launch.
+    Its first-run guide walks you through it.
 
-    If macOS says NBar cannot be opened, the build is not notarized yet.
-    Allow it once in System Settings → Privacy & Security → Open Anyway.
+    NBar is signed with the project's own certificate, not an Apple
+    Developer ID. If macOS says NBar cannot be opened, allow it once in
+    System Settings → Privacy & Security → Open Anyway. The permission
+    is kept across updates.
   EOS
 end

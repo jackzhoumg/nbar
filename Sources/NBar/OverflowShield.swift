@@ -13,9 +13,12 @@ final class OverflowShield {
     var onRightClick: (() -> Void)?
 
     private let panel: NSPanel
-    private let shieldView = ShieldView()
+    private let shieldView: ShieldView
 
-    init() {
+    /// - Parameter showsBackground: Draws a glass capsule behind the mark,
+    ///   which hides « underneath. Without it only the mark is drawn.
+    init(showsBackground: Bool = true) {
+        shieldView = ShieldView(showsBackground: showsBackground)
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 32, height: 24),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -85,7 +88,7 @@ private final class ShieldView: NSView {
     private let background: NSView
     private let markView = MarkView()
 
-    override init(frame frameRect: NSRect) {
+    init(showsBackground: Bool) {
         // A Liquid Glass capsule matches the way macOS 26+ highlights menu
         // bar items. Older systems get the menu material.
         if #available(macOS 26.0, *) {
@@ -104,7 +107,8 @@ private final class ShieldView: NSView {
             effect.layer?.masksToBounds = true
             background = effect
         }
-        super.init(frame: frameRect)
+        super.init(frame: .zero)
+        background.isHidden = !showsBackground
 
         background.autoresizingMask = [.width, .height]
         markView.autoresizingMask = [.width, .height]

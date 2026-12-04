@@ -2,6 +2,8 @@
 import Combine
 import ServiceManagement
 
+/// The panel's state: the items, how they are grouped, and what the person
+/// can do with them.
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var items: [StatusBarItem] = []
@@ -11,48 +13,90 @@ final class AppModel: ObservableObject {
     @Published var searchText = "" {
         didSet { selectFirstIfNeeded(force: true) }
     }
-    @Published var notice: String?
+
+    /// A short message at the bottom of the panel.
+    @Published private(set) var toast: Toast?
 
     /// The highlighted row, driven by both the pointer and the arrow keys.
     @Published var selectedID: String?
 
     @Published var hiderState: MenuBarHider.State = .disabled
-    @Published var hidesOriginalItems = true
     @Published private(set) var launchesAtLogin = false
 
-    var setHidesOriginalItems: ((Bool) -> Void)?
-    var dismissPanel: (() -> Void)?
+    /// Items that sit right of NBar and stay in the menu bar.
+    @Published private(set) var keptVisibleIDs: Set<String> = []
+    /// The item being moved, while a move is in progress.
+    @Published private(set) var movingID: String?
+    @Published private(set) var isPlacingNBar = false
 
+    let preferences: Preferences
     let accessibility: AccessibilityService
+
+    // Supplied by the app delegate.
+    var dismissPanel: (() -> Void)?
+    var showPanel: (() -> Void)?
+    var showSettings: (() -> Void)?
+    var showOnboarding: (() -> Void)?
+    var isKeptVisible: ((StatusBarItem) -> Bool)?
+    var moveItem: ((StatusBarItem, Bool) async -> MenuBarArranger.Outcome)?
+    var placeNBar: (() async -> MenuBarArranger.Outcome)?
+    /// Clicks an item where it is drawn, when it is in the menu bar.
+    var clickDrawnItem: ((StatusBarItem, Bool) async -> Bool)?
+
     private let scanQueue = DispatchQueue(label: "io.github.jackzhoumg.nbar.accessibility-scan", qos: .userInitiated)
     private var pinnedIDs: Set<String>
     private var permissionTimer: Timer?
+    private var toastTask: Task<Void, Never>?
 
-    init(accessibility: AccessibilityService) {
+    struct Toast: Equatable {
+        enum Style { case success, info, warning }
+        let style: Style
+        let message: String
+    }
+
+    init(accessibility: AccessibilityService, preferences: Preferences) {
         self.accessibility = accessibility
+        self.preferences = preferences
         pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: "pinnedStatusItemIDs") ?? [])
         isAuthorized = accessibility.isTrusted
         launchesAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    // MARK: Lists
+    /// Fills the model with fixed data, for rendering screenshots.
+    func loadPreview(items: [StatusBarItem], keptVisible: Set<String>, state: MenuBarHider.State) {
+        self.items = items
+        keptVisibleIDs = keptVisible
+        hiderState = state
+        isAuthorized = true
+        hasLoadedOnce = true
+        selectedID = collapsedRows.dropFirst().first?.id
+    }
+
+    // MARK: Groups
+
+    var isCollapsing: Bool { hiderState == .concealing }
 
     var filteredItems: [StatusBarItem] {
         items.filter { $0.matches(searchText) }
     }
 
-    var filteredPinnedItems: [StatusBarItem] {
-        filteredItems.filter { pinnedIDs.contains($0.id) }
+    /// Items collapsed into NBar, pinned ones first.
+    var collapsedRows: [StatusBarItem] {
+        let rows = filteredItems.filter { !keptVisibleIDs.contains($0.id) }
+        return rows.filter { pinnedIDs.contains($0.id) } + rows.filter { !pinnedIDs.contains($0.id) }
     }
 
-    var filteredOtherItems: [StatusBarItem] {
-        filteredItems.filter { !pinnedIDs.contains($0.id) }
+    /// Items that stay in the menu bar.
+    var menuBarRows: [StatusBarItem] {
+        filteredItems.filter { keptVisibleIDs.contains($0.id) }
     }
 
     /// Rows in the order they appear on screen.
     var visibleRows: [StatusBarItem] {
-        filteredPinnedItems + filteredOtherItems
+        collapsedRows + menuBarRows
     }
+
+    var collapsedCount: Int { items.count - keptVisibleIDs.count }
 
     func isPinned(_ item: StatusBarItem) -> Bool {
         pinnedIDs.contains(item.id)
@@ -66,6 +110,22 @@ final class AppModel: ObservableObject {
         }
         UserDefaults.standard.set(Array(pinnedIDs), forKey: "pinnedStatusItemIDs")
         objectWillChange.send()
+    }
+
+    func isKeptVisible(_ item: StatusBarItem) -> Bool {
+        keptVisibleIDs.contains(item.id)
+    }
+
+    func updateKeptVisible() {
+        guard let isKeptVisible, isCollapsing else {
+            if !keptVisibleIDs.isEmpty, !isCollapsing, movingID == nil {
+                // Without collapsing, every icon is in the menu bar anyway.
+                keptVisibleIDs = []
+            }
+            return
+        }
+        let ids = Set(items.filter(isKeptVisible).map(\.id))
+        if ids != keptVisibleIDs { keptVisibleIDs = ids }
     }
 
     // MARK: Keyboard
@@ -124,6 +184,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.items = result
+                self.updateKeptVisible()
                 self.isAuthorized = service.isTrusted
                 self.isRefreshing = false
                 self.hasLoadedOnce = true
@@ -134,16 +195,35 @@ final class AppModel: ObservableObject {
 
     // MARK: Actions
 
-    func open(_ item: StatusBarItem) {
+    /// Opens the item's menu. `secondary` is a right click, which asks for
+    /// the menu the app shows on a right click when it has one.
+    func open(_ item: StatusBarItem, secondary: Bool = false) {
         dismissPanel?()
+        if isKeptVisible(item), let clickDrawnItem {
+            Task {
+                // Let the panel close first so the click reaches the icon.
+                try? await Task.sleep(for: .milliseconds(80))
+                if await clickDrawnItem(item, secondary) { return }
+                self.press(item, secondary: secondary)
+            }
+            return
+        }
+        press(item, secondary: secondary)
+    }
+
+    private func press(_ item: StatusBarItem, secondary: Bool) {
         let service = accessibility
         // Let the panel close first so the item's menu becomes the key menu.
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            let pressed = service.press(item)
+            let pressed = service.press(item, preferringShowMenu: secondary)
             guard !pressed else { return }
             let activated = service.activateOwner(of: item)
             DispatchQueue.main.async {
-                self?.showNotice(activated ? "\(item.ownerName) 不支持直接展开，已为你打开应用" : "暂时无法打开 \(item.title)")
+                guard let self else { return }
+                if !activated {
+                    self.showPanel?()
+                    self.showToast(.warning, "暂时无法打开 \(item.ownerName)")
+                }
             }
         }
     }
@@ -151,47 +231,84 @@ final class AppModel: ObservableObject {
     func activateApplication(for item: StatusBarItem) {
         dismissPanel?()
         if !accessibility.activateOwner(of: item) {
-            showNotice("无法打开 \(item.ownerName)")
+            showPanel?()
+            showToast(.warning, "无法打开 \(item.ownerName)")
         }
     }
 
-    func toggleHidesOriginalItems() {
-        hidesOriginalItems.toggle()
-        setHidesOriginalItems?(hidesOriginalItems)
+    /// Moves the item into the menu bar, or back into NBar.
+    func setKeptVisible(_ item: StatusBarItem, _ keep: Bool) {
+        guard let moveItem, movingID == nil, isKeptVisible(item) != keep else { return }
+        movingID = item.id
+        Task {
+            let outcome = await moveItem(item, keep)
+            // The menu bar settles after the move; read it again.
+            try? await Task.sleep(for: .seconds(1.5))
+            movingID = nil
+            updateKeptVisible()
+            switch outcome {
+            case .moved, .alreadyThere:
+                showToast(.success, keep ? "\(item.ownerName) 已放到菜单栏上" : "\(item.ownerName) 已收进 NBar")
+            case .notDrawn:
+                showToast(.warning, "菜单栏放不下 \(item.ownerName)。接上外接显示器，或退出几个菜单栏应用后再试")
+            case .nbarNotDrawn:
+                showToast(.warning, "先把 NBar 图标放好，再移动其他图标")
+            case .noRoom:
+                showToast(.info, "刘海右边放不下更多图标了。先把别的图标收进 NBar，再试一次")
+            case .userBusy:
+                showToast(.info, "请先松开鼠标和按键")
+            case .failed:
+                showToast(.warning, "没能移动 \(item.ownerName)，可以按住 ⌘ 手动拖动")
+            }
+        }
+    }
+
+    /// Drags NBar's own icon next to the system icons.
+    func placeNBarIcon(onDone: ((MenuBarArranger.Outcome) -> Void)? = nil) {
+        guard let placeNBar, !isPlacingNBar else { return }
+        isPlacingNBar = true
+        Task {
+            let outcome = await placeNBar()
+            try? await Task.sleep(for: .seconds(1))
+            isPlacingNBar = false
+            onDone?(outcome)
+            switch outcome {
+            case .moved, .alreadyThere:
+                showToast(.success, "NBar 已放好")
+            case .nbarNotDrawn:
+                showToast(.info, "NBar 图标在 « 里。点一下菜单栏上的 «，NBar 会自动放好")
+            case .userBusy:
+                showToast(.info, "请先松开鼠标和按键")
+            case .notDrawn, .failed, .noRoom:
+                showToast(.warning, "没能放好，可以按住 ⌘ 把 NBar 图标拖到输入法左边")
+            }
+        }
     }
 
     func toggleLaunchAtLogin() {
+        setLaunchAtLogin(!launchesAtLogin)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
         do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
+            if enabled {
                 try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
             }
         } catch {
-            showNotice("无法更改开机启动：\(error.localizedDescription)")
+            showToast(.warning, "无法更改开机启动：\(error.localizedDescription)")
         }
         launchesAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    func showAbout() {
-        dismissPanel?()
-        NSApplication.shared.activate()
-        NSApplication.shared.orderFrontStandardAboutPanel(options: [
-            .applicationName: "NBar",
-            .credits: NSAttributedString(
-                string: "把菜单栏图标收进一个竖向列表。\n数据只在本机处理。",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11),
-                    .foregroundColor: NSColor.secondaryLabelColor
-                ]
-            )
-        ])
-    }
-
-    func showNotice(_ message: String) {
-        notice = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            if self?.notice == message { self?.notice = nil }
+    func showToast(_ style: Toast.Style, _ message: String) {
+        toast = Toast(style: style, message: message)
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(style == .warning ? 5 : 3))
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
         }
     }
 

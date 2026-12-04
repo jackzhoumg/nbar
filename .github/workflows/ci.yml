@@ -32,6 +32,29 @@ jobs:
       - name: Logic checks
         run: make check
 
+      - name: Import signing identity
+        # The same self-signed certificate as local builds, so macOS keeps
+        # NBar's Accessibility permission across updates.
+        env:
+          P12_BASE64: ${{ secrets.NBAR_SIGNING_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.NBAR_SIGNING_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12_BASE64" ]; then
+            echo "No NBAR_SIGNING_P12_BASE64 secret; the build is ad-hoc signed."
+            exit 0
+          fi
+          DIR="$HOME/Library/Application Support/NBar Signing"
+          mkdir -p "$DIR"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/nbar.p12"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          printf '%s' "$KEYCHAIN_PASSWORD" > "$DIR/keychain-password"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$DIR/nbar-signing.keychain-db"
+          security set-keychain-settings "$DIR/nbar-signing.keychain-db"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$DIR/nbar-signing.keychain-db"
+          security import "$RUNNER_TEMP/nbar.p12" -k "$DIR/nbar-signing.keychain-db" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$DIR/nbar-signing.keychain-db" > /dev/null
+          rm "$RUNNER_TEMP/nbar.p12"
+
       - name: Build universal app
         env:
           UNIVERSAL: "1"
@@ -41,6 +64,7 @@ jobs:
       - name: Verify bundle
         run: |
           codesign --verify --strict build/NBar.app
+          codesign -dvv --requirements - build/NBar.app 2>&1 | grep -E 'Authority|designated'
           lipo -info build/NBar.app/Contents/MacOS/NBar
           plutil -lint build/NBar.app/Contents/Info.plist
 
@@ -84,4 +108,4 @@ jobs:
             --prerelease \
             --target "$GITHUB_SHA" \
             --title "Nightly build" \
-            --notes "Built automatically from \`${GITHUB_SHA::7}\` on main. Not notarized unless signing secrets are configured; see the README if macOS blocks it."
+            --notes "Built automatically from \`${GITHUB_SHA::7}\` on main. On first launch macOS asks you to confirm opening it; see the README."

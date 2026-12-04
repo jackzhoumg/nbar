@@ -1,22 +1,28 @@
 import AppKit
+import Combine
 import OSLog
 
 /// Collapses the status items to the left of NBar's own item.
 ///
 /// macOS 27 draws every status item in MenuBarAgent and moves items that do
 /// not fit into its own overflow (the « button). NBar widens its own item to
-/// fill the space between the notch and NBar, so every item to its left
-/// overflows. The collapsed items stay reachable through Accessibility from
-/// NBar's panel. NBar draws its mark over « and intercepts clicks on it, so a
-/// click opens NBar instead of spreading the collapsed items. No private API
-/// is used.
+/// fill the space between the start of the status area and NBar, so every
+/// item to its left overflows. The collapsed items stay reachable through
+/// Accessibility from NBar's panel. NBar draws its mark over « and intercepts
+/// clicks on it, so a click opens NBar instead of spreading the collapsed
+/// items. No private API is used.
 ///
-/// Two macOS 27 behaviors shape this design:
+/// macOS 27 behaviors that shape this design:
 /// - Items from one app overflow as a group, so NBar must own exactly one
 ///   status item. A separate spacer item would drag NBar into the overflow.
+/// - Each display lays out the same items independently, but an item has one
+///   width everywhere. NBar sizes itself for one display, chosen by
+///   `CollapseDisplayMode`.
 /// - If the widened item does not fit, MenuBarAgent overflows it or draws «
-///   on top of it. NBar then steps the width down until it fits, and never
-///   grows past a width that did not fit.
+///   on top of it. NBar then shrinks, and never grows past a width that did
+///   not fit.
+/// - Every width change makes MenuBarAgent reflow and animate the bar.
+///   NBar waits for the bar to settle before it changes the width again.
 @MainActor
 final class MenuBarHider {
     /// Room left of NBar for MenuBarAgent's overflow button and its padding.
@@ -29,15 +35,32 @@ final class MenuBarHider {
     nonisolated static let shrinkStep: CGFloat = 24
     /// Ignore width changes smaller than this, to avoid needless reflows.
     nonisolated static let growthThreshold: CGFloat = 12
+    /// How long MenuBarAgent takes to finish reflowing after a change.
+    nonisolated static let settleTime: TimeInterval = 1.2
 
     /// Returns the item length that fills the menu bar from `boundaryX` to
-    /// the item's right edge, or nil when there is no room to hide anything.
+    /// `itemMaxX`, or nil when there is no room to hide anything.
     nonisolated static func concealingLength(itemMaxX: CGFloat, boundaryX: CGFloat) -> CGFloat? {
         let length = (itemMaxX - boundaryX - overflowMargin - itemPadding).rounded(.down)
         return length >= minimumConcealingLength ? length : nil
     }
 
-    /// Converts between AX/CoreGraphics frames (origin at the top left of the
+    /// The width NBar should have, measured to the item on its right.
+    ///
+    /// The limit comes from the right neighbor, not NBar's own right edge:
+    /// NBar's edge moves as NBar grows, and measuring from it made NBar grow
+    /// without end until macOS discarded it. The result is also capped at the
+    /// status area, since macOS 27 drops any status item wider than that.
+    nonisolated static func targetLength(rightEdgeX: CGFloat, boundaryX: CGFloat, regionWidth: CGFloat) -> CGFloat? {
+        guard let length = concealingLength(itemMaxX: rightEdgeX, boundaryX: boundaryX) else { return nil }
+        return min(length, maximumLength(regionWidth: regionWidth))
+    }
+
+    nonisolated static func maximumLength(regionWidth: CGFloat) -> CGFloat {
+        max(minimumConcealingLength, (regionWidth - overflowMargin - itemPadding).rounded(.down))
+    }
+
+    /// Converts between global display frames (origin at the top left of the
     /// primary display) and Cocoa frames (origin at the bottom left). The
     /// conversion is its own inverse.
     nonisolated static func cocoaFrame(fromAX frame: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
@@ -49,6 +72,20 @@ final class MenuBarHider {
         )
     }
 
+    /// The display NBar collapses icons on.
+    nonisolated static func collapseDisplay(
+        mode: CollapseDisplayMode,
+        displays: [MenuBarDisplay],
+        mouseDisplay: MenuBarDisplay?
+    ) -> MenuBarDisplay? {
+        switch mode {
+        case .notchedDisplay:
+            displays.first { $0.notchMaxX != nil } ?? displays.first
+        case .followMouse:
+            mouseDisplay ?? displays.first
+        }
+    }
+
     enum State: Equatable {
         case disabled
         /// macOS before 27 has no system overflow to collapse items into.
@@ -56,21 +93,36 @@ final class MenuBarHider {
         case concealing
         /// NBar's item is not drawn in the visible bar, so it cannot be sized.
         case needsPlacement
-        /// NBar sits too close to the notch to have anything on its left.
+        /// NBar sits too close to the start of the status area.
         case nothingToHide
+        /// Paused while NBar rearranges items.
+        case suspended
     }
 
     var onStateChange: ((State) -> Void)?
     var onActivate: (() -> Void)?
     var onContextMenu: (() -> Void)?
+    /// NBar sits in the overflow and the person just spread it out, so NBar's
+    /// icon is drawn and can move itself into place.
+    var onPlacementOpportunity: (() -> Void)?
 
     private let statusItem: NSStatusItem
     private let accessibility: AccessibilityService
+    private let preferences: Preferences
     private let shield = OverflowShield()
+    /// NBar's mark on displays NBar is not sized for, where its item is blank.
+    private var marks: [CGDirectDisplayID: OverflowShield] = [:]
     private let interceptor = OverflowClickInterceptor()
     private let queue = DispatchQueue(label: "io.github.jackzhoumg.nbar.menu-bar-geometry", qos: .utility)
+    private let log = Logger(subsystem: "io.github.jackzhoumg.nbar", category: "MenuBarHider")
     private var timer: Timer?
     private var isMeasuring = false
+    private var isSuspended = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    /// The display NBar is sized for, and one the mouse moved to.
+    private(set) var targetDisplay: MenuBarDisplay?
+    private var candidateDisplay: MenuBarDisplay?
 
     /// Length currently in use, nil while NBar is at its normal size.
     private var attemptedLength: CGFloat?
@@ -80,16 +132,18 @@ final class MenuBarHider {
     private var pendingGrowth: CGFloat?
     /// Consecutive reads in which the widened item did not fit.
     private var missedReads = 0
-    /// The left edge of NBar's right neighbor in the last read.
+    /// The left edge of NBar's right neighbor, and the status area's start,
+    /// in the last read.
     private var lastRightEdge: CGFloat?
+    private var lastBoundary: CGFloat?
     /// The largest length known to fit for a given right edge.
     private var ceiling: (rightEdge: CGFloat, length: CGFloat)?
-    private let log = Logger(subsystem: "io.github.jackzhoumg.nbar", category: "MenuBarHider")
+    private var lastChange = Date.distantPast
     private var markVisibleInItem = true
 
-    /// The latest « frame (AX coordinates) and whether it is spread out.
-    private var overflowFrame: CGRect?
-    private var overflowIsExpanded = false
+    /// The latest read of the target display.
+    private(set) var snapshot = MenuBarSnapshot()
+    private(set) var itemFrame: CGRect?
 
     private(set) var state: State = .disabled {
         didSet {
@@ -104,17 +158,12 @@ final class MenuBarHider {
         return false
     }
 
-    var isEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: "hideOriginalItems") as? Bool ?? true }
-        set {
-            UserDefaults.standard.set(newValue, forKey: "hideOriginalItems")
-            reset()
-        }
-    }
+    var isEnabled: Bool { preferences.hidesOriginalItems }
 
-    init(statusItem: NSStatusItem, accessibility: AccessibilityService) {
+    init(statusItem: NSStatusItem, accessibility: AccessibilityService, preferences: Preferences) {
         self.statusItem = statusItem
         self.accessibility = accessibility
+        self.preferences = preferences
 
         shield.onClick = { [weak self] in self?.onActivate?() }
         shield.onRightClick = { [weak self] in self?.onContextMenu?() }
@@ -123,6 +172,18 @@ final class MenuBarHider {
             isRight ? self?.onContextMenu?() : self?.onActivate?()
         }
         applyLength(nil, showsMark: true)
+
+        preferences.$hidesOriginalItems.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.reset() } }
+            .store(in: &cancellables)
+        preferences.$displayMode.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.targetDisplay = nil
+                    self?.reset()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     func start() {
@@ -134,7 +195,7 @@ final class MenuBarHider {
     }
 
     /// Returns NBar to its normal size and measures again from scratch.
-    /// Used when the screen changes or the feature is toggled.
+    /// Used when the screen changes or a setting is toggled.
     func reset() {
         attemptedLength = nil
         lastGoodLength = nil
@@ -142,13 +203,33 @@ final class MenuBarHider {
         missedReads = 0
         ceiling = nil
         lastRightEdge = nil
-        shield.hide()
+        lastBoundary = nil
+        itemFrame = nil
+        lastChange = Date()
+        hideAllMarks()
         applyLength(nil, showsMark: true)
         update()
     }
 
+    /// Stops collapsing and returns NBar to its normal size, so items can be
+    /// rearranged. Clicks on « reach macOS while suspended.
+    func suspend() {
+        isSuspended = true
+        attemptedLength = nil
+        hideAllMarks()
+        applyLength(nil, showsMark: true)
+        state = .suspended
+    }
+
+    func resume() {
+        isSuspended = false
+        state = .disabled
+        reset()
+    }
+
     func setPanelOpen(_ open: Bool) {
         shield.setHighlighted(open)
+        marks.values.forEach { $0.setHighlighted(open) }
     }
 
     func update() {
@@ -156,9 +237,10 @@ final class MenuBarHider {
             state = .unsupported
             return
         }
-        guard isEnabled, accessibility.isTrusted, let screen = NSScreen.screens.first else {
+        guard !isSuspended else { return }
+        guard isEnabled, accessibility.isTrusted else {
             attemptedLength = nil
-            shield.hide()
+            hideAllMarks()
             applyLength(nil, showsMark: true)
             state = .disabled
             return
@@ -171,88 +253,125 @@ final class MenuBarHider {
                 log.error("Click interceptor for « could not start; the shield handles clicks")
             }
         }
-        guard !isMeasuring else { return }
+        chooseTargetDisplay()
+        guard let display = targetDisplay, !isMeasuring else { return }
         isMeasuring = true
 
-        // On a notched display, status items live right of the notch.
-        // Without a notch, keep the left half for the app's own menus.
-        let boundaryX = screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX
-        let regionWidth = screen.frame.maxX - boundaryX
-        let screenHeight = screen.frame.height
-        let screenMaxX = screen.frame.maxX
         let pid = ProcessInfo.processInfo.processIdentifier
         let service = accessibility
+        let others = MenuBarDisplay.all().filter { $0 != display }
 
         queue.async { [weak self] in
-            let geometry = service.menuBarGeometry(ownedBy: pid, minimumX: boundaryX, maximumX: screenMaxX)
+            let snapshot = service.menuBarSnapshot(on: display.bounds)
+            let menusWidth = display.notchMaxX == nil ? service.applicationMenusWidth() : nil
+            // Where NBar's item sits on the other displays, for its mark.
+            let otherFrames = others.compactMap { other -> (CGDirectDisplayID, CGRect)? in
+                service.menuBarSnapshot(on: other.bounds).drawnFrames(ownedBy: pid).first.map { (other.id, $0) }
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isMeasuring = false
-                self.apply(geometry, boundaryX: boundaryX, regionWidth: regionWidth, screenHeight: screenHeight)
+                guard !self.isSuspended, self.targetDisplay == display else { return }
+                self.apply(snapshot, pid: pid, display: display, appMenusWidth: menusWidth)
+                self.updateMarks(on: Dictionary(otherFrames, uniquingKeysWith: { first, _ in first }))
             }
+        }
+    }
+
+    /// Picks the display to size NBar for. When following the mouse, a switch
+    /// waits until the mouse has stayed on the new display for two reads, so
+    /// passing over another display does not reflow the menu bar.
+    private func chooseTargetDisplay() {
+        let displays = MenuBarDisplay.all()
+        if let current = targetDisplay, !displays.contains(current) {
+            targetDisplay = nil
+        }
+        let wanted = Self.collapseDisplay(
+            mode: preferences.displayMode,
+            displays: displays,
+            mouseDisplay: MenuBarDisplay.underMouse()
+        )
+        guard let wanted else { return }
+        guard let current = targetDisplay else {
+            targetDisplay = wanted
+            return
+        }
+        guard wanted != current else {
+            candidateDisplay = nil
+            return
+        }
+        if preferences.displayMode == .notchedDisplay || candidateDisplay == wanted {
+            log.notice("Collapsing on display \(wanted.id, privacy: .public)")
+            candidateDisplay = nil
+            targetDisplay = wanted
+            reset()
+        } else {
+            candidateDisplay = wanted
         }
     }
 
     // MARK: Sizing
 
-    /// The width NBar should have, measured to the item on its right.
-    ///
-    /// The limit comes from the right neighbor, not NBar's own right edge:
-    /// NBar's edge can move as NBar grows, and measuring from it made NBar
-    /// grow without end until macOS discarded it. The result is also capped
-    /// at the width of the region right of the notch, since macOS 27 drops
-    /// any status item wider than that.
-    nonisolated static func targetLength(rightEdgeX: CGFloat, boundaryX: CGFloat, regionWidth: CGFloat) -> CGFloat? {
-        guard let length = concealingLength(itemMaxX: rightEdgeX, boundaryX: boundaryX) else { return nil }
-        return min(length, maximumLength(regionWidth: regionWidth))
-    }
-
-    nonisolated static func maximumLength(regionWidth: CGFloat) -> CGFloat {
-        max(minimumConcealingLength, (regionWidth - overflowMargin - itemPadding).rounded(.down))
-    }
-
-    private func apply(
-        _ geometry: AccessibilityService.MenuBarGeometry,
-        boundaryX: CGFloat,
-        regionWidth: CGFloat,
-        screenHeight: CGFloat
-    ) {
+    private func apply(_ snapshot: MenuBarSnapshot, pid: pid_t, display: MenuBarDisplay, appMenusWidth: CGFloat?) {
         guard isEnabled else { return }
+        var boundaryX = display.statusAreaMinX(appMenusWidth: appMenusWidth)
+        // Without a notch the status area ends at the app menus, which are
+        // only estimated. Once something overflows, macOS puts « exactly at
+        // the start of the status area, so use that instead.
+        if display.notchMaxX == nil, !snapshot.overflowIsExpanded, let overflow = snapshot.overflowButtonFrame {
+            boundaryX = overflow.minX - 4
+        }
+        let regionWidth = display.bounds.maxX - boundaryX
+        let frame = snapshot.drawnFrame(ownedBy: pid, minimumX: boundaryX)
+        self.snapshot = snapshot
+        itemFrame = frame
+
         log.debug("""
-            Read: item=\(geometry.itemFrame.map { "\($0.minX)…\($0.maxX)" } ?? "none", privacy: .public) \
-            neighbor=\(geometry.rightNeighborMinX.map { "\($0)" } ?? "none", privacy: .public) \
-            overflow=\(geometry.overflowButtonFrame.map { "\($0.minX)" } ?? "none", privacy: .public) \
-            expanded=\(geometry.overflowIsExpanded, privacy: .public) length=\(self.attemptedLength ?? 0, privacy: .public)
+            Read display=\(display.id, privacy: .public) item=\(frame.map { "\($0.minX)…\($0.maxX)" } ?? "none", privacy: .public) \
+            boundary=\(boundaryX, privacy: .public) \
+            overflow=\(snapshot.overflowButtonFrame.map { "\($0.minX)" } ?? "none", privacy: .public) \
+            expanded=\(snapshot.overflowIsExpanded, privacy: .public) length=\(self.attemptedLength ?? 0, privacy: .public)
             """)
-        overflowFrame = geometry.overflowButtonFrame
-        overflowIsExpanded = geometry.overflowIsExpanded
-        defer { updateShield(screenHeight: screenHeight) }
+        defer { updateShield() }
 
         // The user spread the overflow out (»). Leave the layout alone until
         // they collapse it again.
-        if geometry.overflowIsExpanded { return }
-
-        guard let attempted = attemptedLength else {
-            startConcealing(geometry, boundaryX: boundaryX, regionWidth: regionWidth)
+        if snapshot.overflowIsExpanded {
+            if attemptedLength == nil, state == .needsPlacement, !snapshot.drawnFrames(ownedBy: pid).isEmpty {
+                onPlacementOpportunity?()
+            }
             return
         }
 
-        guard let frame = geometry.itemFrame else {
-            handleMiss(attempted: attempted)
+        // MenuBarAgent is still animating the last change. Its frames are
+        // in motion, so wait instead of reacting to them.
+        let isSettling = Date().timeIntervalSince(lastChange) < Self.settleTime
+
+        guard let attempted = attemptedLength else {
+            guard !isSettling else { return }
+            startConcealing(snapshot, frame: frame, pid: pid, boundaryX: boundaryX, regionWidth: regionWidth)
+            return
+        }
+        guard let frame else {
+            if !isSettling { handleMiss(attempted: attempted) }
             return
         }
 
         missedReads = 0
         lastGoodLength = attempted
         state = .concealing
+        guard !isSettling else { return }
 
-        let rightEdge = geometry.rightNeighborMinX ?? frame.maxX
+        let rightEdge = snapshot.rightNeighborMinX(of: frame, excluding: pid) ?? frame.maxX
+        let rightEdgeMoved = lastRightEdge.map { abs($0 - rightEdge) >= 4 } ?? true
+        let boundaryMoved = lastBoundary.map { abs($0 - boundaryX) >= 4 } ?? false
         lastRightEdge = rightEdge
+        lastBoundary = boundaryX
         guard var target = Self.targetLength(rightEdgeX: rightEdge, boundaryX: boundaryX, regionWidth: regionWidth) else {
             return
         }
         if let ceiling {
-            if abs(ceiling.rightEdge - rightEdge) < 8 {
+            if abs(ceiling.rightEdge - rightEdge) < 8, !boundaryMoved {
                 target = min(target, ceiling.length)
             } else {
                 self.ceiling = nil
@@ -264,13 +383,21 @@ final class MenuBarHider {
             return
         }
         if target < attempted {
-            // Something appeared on the right. Shrinking is always safe.
+            // Something appeared on the right, or the app menus got wider.
+            // Shrinking is always safe.
             pendingGrowth = nil
-            setLength(target, reason: "right neighbor moved to \(rightEdge)")
+            setLength(target, reason: "status area narrowed to \(boundaryX)…\(rightEdge)")
             return
         }
-        // Grow only once two reads agree, so one transient frame from a
-        // reflow cannot widen NBar.
+        // The app menus changed while the right side stayed put: that is a
+        // real change, not a reflow in progress, so follow it at once.
+        if boundaryMoved, !rightEdgeMoved {
+            pendingGrowth = nil
+            setLength(target, reason: "app menus moved to \(boundaryX)")
+            return
+        }
+        // Otherwise grow only once two reads agree, so one transient frame
+        // from a reflow cannot widen NBar.
         if let pending = pendingGrowth, abs(pending - target) <= 4 {
             pendingGrowth = nil
             setLength(target, reason: "room freed up to \(rightEdge)")
@@ -280,34 +407,48 @@ final class MenuBarHider {
     }
 
     private func startConcealing(
-        _ geometry: AccessibilityService.MenuBarGeometry,
+        _ snapshot: MenuBarSnapshot,
+        frame: CGRect?,
+        pid: pid_t,
         boundaryX: CGFloat,
         regionWidth: CGFloat
     ) {
-        guard let frame = geometry.itemFrame else {
-            state = .needsPlacement
+        guard let frame else {
+            state = snapshot.hasMenuBar ? .needsPlacement : .disabled
             return
         }
-        let rightEdge = geometry.rightNeighborMinX ?? frame.maxX
+        let rightEdge = snapshot.rightNeighborMinX(of: frame, excluding: pid) ?? frame.maxX
         lastRightEdge = rightEdge
+        lastBoundary = boundaryX
         guard let length = Self.targetLength(rightEdgeX: rightEdge, boundaryX: boundaryX, regionWidth: regionWidth) else {
-            state = .nothingToHide
+            // The icons kept right of NBar can fill the bar by themselves, so
+            // everything left of NBar is already in the overflow at NBar's
+            // normal size. That is collapsed too; only « needs taking over.
+            state = Self.everythingLeftIsCollapsed(snapshot, nbar: frame, pid: pid) ? .concealing : .nothingToHide
             return
         }
         missedReads = 0
-        setLength(length, reason: "start, right edge \(rightEdge)")
+        setLength(length, reason: "start, status area \(boundaryX)…\(rightEdge)")
+    }
+
+    /// Whether « exists and no app icon is drawn left of NBar.
+    nonisolated static func everythingLeftIsCollapsed(_ snapshot: MenuBarSnapshot, nbar: CGRect, pid: pid_t) -> Bool {
+        guard snapshot.overflowButtonFrame != nil else { return false }
+        return !snapshot.containers.contains { container in
+            container.isDrawn && container.owner != nil && container.owner != pid && container.frame.maxX <= nbar.minX + 2
+        }
     }
 
     /// NBar's widened item was not drawn, or « is drawn on top of it.
     private func handleMiss(attempted: CGFloat) {
-        // MenuBarAgent animates for a moment after a change. Only treat
-        // the item as not fitting after two consecutive misses.
+        // Only treat the item as not fitting after two consecutive misses.
         missedReads += 1
         guard missedReads >= 2 else { return }
         missedReads = 0
         pendingGrowth = nil
 
-        let smaller = attempted - Self.shrinkStep
+        // Large items shrink faster, so a big overshoot recovers quickly.
+        let smaller = attempted - max(Self.shrinkStep, (attempted * 0.12).rounded())
         if let lastRightEdge {
             ceiling = (lastRightEdge, smaller)
         }
@@ -324,6 +465,7 @@ final class MenuBarHider {
             log.notice("Nothing fits left of NBar; showing NBar at normal size")
             attemptedLength = nil
             lastGoodLength = nil
+            lastChange = Date()
             applyLength(nil, showsMark: true)
             state = .nothingToHide
         }
@@ -332,23 +474,30 @@ final class MenuBarHider {
     private func setLength(_ length: CGFloat, reason: String) {
         log.notice("Length \(self.attemptedLength ?? 0, privacy: .public) → \(length, privacy: .public): \(reason, privacy: .public)")
         attemptedLength = length
+        lastChange = Date()
         applyLength(length, showsMark: false)
     }
 
     // MARK: Clicks on «
 
     private func shouldIntercept(_ point: CGPoint) -> Bool {
-        guard isEnabled, state != .disabled, state != .unsupported, point.y < 50 else { return false }
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        // Before NBar has collapsed anything, « belongs to the user: they may
+        // need it to find NBar's own icon.
+        guard isEnabled, !isSuspended, state == .concealing else { return false }
+        // Only clicks in a menu bar strip can land on «.
+        guard MenuBarDisplay.all().contains(where: { $0.menuBarStrip.contains(point) }) else { return false }
 
         if let shieldFrame = shield.visibleFrame {
-            let axFrame = Self.cocoaFrame(fromAX: shieldFrame, primaryScreenHeight: primaryHeight)
-            if axFrame.contains(point) { return true }
+            let globalFrame = Self.cocoaFrame(fromAX: shieldFrame, primaryScreenHeight: MenuBarDisplay.primaryHeight)
+            if globalFrame.contains(point) { return true }
         }
-        if !overflowIsExpanded, let overflowFrame, overflowFrame.insetBy(dx: -3, dy: -3).contains(point) {
+        if !snapshot.overflowIsExpanded,
+           let overflowFrame = snapshot.overflowButtonFrame,
+           overflowFrame.insetBy(dx: -3, dy: -3).contains(point) {
             return true
         }
-        // « may have moved since the last read. Ask the system what is there.
+        // « may have moved since the last read.
+        guard let target = targetDisplay, target.menuBarStrip.contains(point) else { return false }
         let hit = accessibility.overflowButton(at: point)
         return hit.isOverflowButton && !hit.isExpanded
     }
@@ -357,8 +506,8 @@ final class MenuBarHider {
 
     /// While collapsing, NBar's mark lives on the shield over «. Otherwise
     /// the mark is drawn in NBar's own status item.
-    private func updateShield(screenHeight: CGFloat) {
-        guard state == .concealing, !overflowIsExpanded, let overflowFrame else {
+    private func updateShield() {
+        guard state == .concealing, !snapshot.overflowIsExpanded, let overflowFrame = snapshot.overflowButtonFrame else {
             shield.hide()
             if attemptedLength != nil {
                 // No « to cover. Keep NBar recognizable in its own item.
@@ -366,14 +515,45 @@ final class MenuBarHider {
             }
             return
         }
-        shield.show(over: Self.cocoaFrame(fromAX: overflowFrame, primaryScreenHeight: screenHeight))
+        shield.show(over: Self.cocoaFrame(fromAX: overflowFrame, primaryScreenHeight: MenuBarDisplay.primaryHeight))
         setMarkVisibleInItem(false)
+    }
+
+    /// While the item is blank, other displays show NBar's mark at the right
+    /// end of NBar's item, where the mark would normally be drawn. Clicks
+    /// pass through to the item itself.
+    private func updateMarks(on frames: [CGDirectDisplayID: CGRect]) {
+        guard !markVisibleInItem else {
+            hideAllMarks(keepingShield: true)
+            return
+        }
+        for (id, mark) in marks where frames[id] == nil {
+            mark.hide()
+        }
+        for (id, itemFrame) in frames {
+            let mark = marks[id] ?? makeMark(for: id)
+            let markFrame = CGRect(x: itemFrame.maxX - 30, y: itemFrame.minY, width: 22, height: itemFrame.height)
+            mark.show(over: Self.cocoaFrame(fromAX: markFrame, primaryScreenHeight: MenuBarDisplay.primaryHeight))
+        }
+    }
+
+    private func makeMark(for id: CGDirectDisplayID) -> OverflowShield {
+        let mark = OverflowShield(showsBackground: false)
+        mark.passesClicksThrough = true
+        marks[id] = mark
+        return mark
+    }
+
+    private func hideAllMarks(keepingShield: Bool = false) {
+        if !keepingShield { shield.hide() }
+        marks.values.forEach { $0.hide() }
     }
 
     private func setMarkVisibleInItem(_ visible: Bool) {
         guard visible != markVisibleInItem else { return }
         markVisibleInItem = visible
         statusItem.button?.image = Self.makeImage(width: statusItem.length > 0 ? statusItem.length : 22, showsMark: visible)
+        if visible { hideAllMarks(keepingShield: true) }
     }
 
     /// Sets NBar's item length. `nil` means the normal square size.

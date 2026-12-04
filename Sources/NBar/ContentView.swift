@@ -1,16 +1,17 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum PanelMetrics {
     static let width: CGFloat = 340
-    static let headerHeight: CGFloat = 104
-    static let hintHeight: CGFloat = 70
-    static let rowHeight: CGFloat = 44
-    static let sectionHeaderHeight: CGFloat = 26
-    static let footerHeight: CGFloat = 34
-    static let minimumListHeight: CGFloat = 150
-    static let maximumHeight: CGFloat = 560
-    static let permissionHeight: CGFloat = 430
+    static let headerHeight: CGFloat = 98
+    static let bannerHeight: CGFloat = 92
+    static let rowHeight: CGFloat = 40
+    static let sectionHeaderHeight: CGFloat = 30
+    static let footerHeight: CGFloat = 32
+    static let minimumListHeight: CGFloat = 140
+    static let maximumHeight: CGFloat = 600
+    static let permissionHeight: CGFloat = 300
 }
 
 struct ContentView: View {
@@ -21,58 +22,55 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if model.isAuthorized {
                 header
-                if let hint = placementHint {
-                    HintCard(text: hint)
-                        .padding(.horizontal, 12)
+                if let banner = placementBanner {
+                    banner
+                        .padding(.horizontal, 10)
                         .padding(.bottom, 8)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                Divider().opacity(0.6)
+                Divider().opacity(0.5)
                 content
                     .frame(maxHeight: .infinity)
-                Divider().opacity(0.6)
+                Divider().opacity(0.5)
                 footer
             } else {
-                PermissionView(model: model)
+                PermissionNeededView(model: model)
             }
         }
         .frame(width: PanelMetrics.width)
         .frame(maxHeight: .infinity, alignment: .top)
         .overlay(alignment: .bottom) {
-            if let notice = model.notice {
-                Text(notice)
-                    .font(.system(size: 12, weight: .medium))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.primary.opacity(0.08)))
-                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-                    .padding(.bottom, 44)
-                    .padding(.horizontal, 16)
+            if let toast = model.toast {
+                ToastView(toast: toast)
+                    .padding(.bottom, PanelMetrics.footerHeight + 10)
+                    .padding(.horizontal, 14)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeOut(duration: 0.18), value: model.notice)
+        .animation(.spring(duration: 0.28), value: model.toast)
+        .animation(.easeOut(duration: 0.2), value: model.hiderState)
     }
 
     // MARK: Header
 
     private var header: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                BrandBadge(size: 28)
-                VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 9) {
+                BrandBadge(size: 26)
+                VStack(alignment: .leading, spacing: 0) {
                     Text("NBar")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                     Text(subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                 }
                 Spacer()
-                SettingsMenu(model: model)
+                HeaderButton(symbol: "gearshape", help: "设置") { model.showSettings?() }
+                    .accessibilityIdentifier("settings")
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -87,11 +85,12 @@ struct ContentView: View {
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
+                    .help("清除")
                 }
             }
             .padding(.horizontal, 9)
-            .frame(height: 30)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .frame(height: 28)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .padding(.horizontal, 12)
         .padding(.top, 12)
@@ -99,24 +98,44 @@ struct ContentView: View {
     }
 
     private var subtitle: String {
-        if model.isRefreshing && !model.hasLoadedOnce { return "正在读取…" }
-        let count = model.items.count
-        return model.hiderState == .concealing ? "\(count) 个图标已收起" : "\(count) 个图标"
+        if model.isRefreshing && !model.hasLoadedOnce { return "正在读取菜单栏…" }
+        switch model.hiderState {
+        case .concealing:
+            return "\(model.collapsedCount) 个图标收在这里"
+        case .unsupported:
+            return "\(model.items.count) 个图标"
+        case .disabled where !model.preferences.hidesOriginalItems:
+            return "\(model.items.count) 个图标 · 收起已关闭"
+        default:
+            return "\(model.items.count) 个图标"
+        }
     }
 
-    private var placementHint: String? {
-        guard model.hidesOriginalItems else { return nil }
+    // MARK: Placement
+
+    private var placementBanner: PlacementBanner? {
+        guard model.preferences.hidesOriginalItems else { return nil }
         switch model.hiderState {
         case .needsPlacement:
-            return "NBar 现在在系统的 « 里。点开 «，按住 ⌘ 把 NBar 图标拖到右侧，比如输入法左边。"
+            return PlacementBanner(
+                title: "NBar 图标在系统的 « 里",
+                message: "点一下菜单栏上的 «，NBar 会自动把自己放到输入法左边。接了外接屏时也可以直接点下面的按钮。",
+                actionTitle: "帮我放好",
+                model: model
+            )
         case .nothingToHide:
-            return "NBar 左边没有可收起的图标。按住 ⌘ 把 NBar 图标往右拖，它左边的图标会自动收起。"
-        case .disabled, .concealing, .unsupported:
+            return PlacementBanner(
+                title: "NBar 图标的位置太靠左",
+                message: "它左边没有图标可收。放到输入法左边后，第三方图标都会收进来。",
+                actionTitle: "帮我放好",
+                model: model
+            )
+        default:
             return nil
         }
     }
 
-    // MARK: Content
+    // MARK: List
 
     @ViewBuilder
     private var content: some View {
@@ -128,7 +147,7 @@ struct ContentView: View {
             EmptyState(
                 symbol: "menubar.rectangle",
                 title: "没有可收纳的图标",
-                message: "第三方应用的状态栏图标会显示在这里。"
+                message: "第三方应用的菜单栏图标会显示在这里。系统图标，比如电池和时钟，留在菜单栏上。"
             )
         } else if model.visibleRows.isEmpty {
             EmptyState(symbol: "magnifyingglass", title: "没有找到“\(model.searchText)”", message: nil)
@@ -136,11 +155,27 @@ struct ContentView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        section("置顶", items: model.filteredPinnedItems)
-                        section(model.filteredPinnedItems.isEmpty ? nil : "全部", items: model.filteredOtherItems)
+                        if model.isCollapsing {
+                            ItemSection(
+                                title: "收在 NBar 里",
+                                items: model.collapsedRows,
+                                keepVisible: false,
+                                emptyHint: "拖到这里，收进 NBar",
+                                model: model
+                            )
+                            ItemSection(
+                                title: "菜单栏上",
+                                items: model.menuBarRows,
+                                keepVisible: true,
+                                emptyHint: "把图标拖到这里，让它一直显示在菜单栏上",
+                                model: model
+                            )
+                        } else {
+                            ItemSection(title: nil, items: model.visibleRows, keepVisible: nil, emptyHint: nil, model: model)
+                        }
                     }
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
+                    .padding(.bottom, 6)
                 }
                 .onChange(of: model.selectedID) { _, id in
                     guard let id else { return }
@@ -150,45 +185,16 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
-    private func section(_ title: String?, items: [StatusBarItem]) -> some View {
-        if !items.isEmpty {
-            if let title {
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
-                    .frame(height: PanelMetrics.sectionHeaderHeight, alignment: .bottom)
-                    .padding(.bottom, 2)
-            }
-            ForEach(items) { item in
-                StatusItemRow(
-                    item: item,
-                    isPinned: model.isPinned(item),
-                    isSelected: model.selectedID == item.id,
-                    model: model
-                )
-                .id(item.id)
-            }
-        }
-    }
-
     // MARK: Footer
 
     private var footer: some View {
         HStack(spacing: 12) {
-            if model.hiderState == .concealing {
-                Label("原图标已收起", systemImage: "checkmark.circle.fill")
-                    .labelStyle(.titleAndIcon)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("NBar \(Bundle.main.shortVersion)")
-                    .foregroundStyle(.tertiary)
+            KeyHint(keys: "↩", label: "打开")
+            KeyHint(keys: "右键", label: "应用菜单")
+            if model.isCollapsing {
+                KeyHint(keys: "拖动", label: "换分组")
             }
             Spacer()
-            KeyHint(keys: "↑↓", label: "选择")
-            KeyHint(keys: "↩", label: "打开")
         }
         .font(.system(size: 11))
         .padding(.horizontal, 12)
@@ -196,13 +202,81 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Sections
+
+private struct ItemSection: View {
+    let title: String?
+    let items: [StatusBarItem]
+    /// The group this section stands for, nil when the list is not grouped.
+    let keepVisible: Bool?
+    let emptyHint: String?
+    @ObservedObject var model: AppModel
+    @StateObject private var targeted = ViewState(false)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let title {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    if !items.isEmpty {
+                        Text("\(items.count)")
+                            .monospacedDigit()
+                    }
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: PanelMetrics.sectionHeaderHeight, alignment: .bottom)
+                .padding(.bottom, 3)
+            }
+
+            if items.isEmpty, let emptyHint, model.searchText.isEmpty {
+                Text(emptyHint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: PanelMetrics.rowHeight)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.secondary.opacity(targeted.value ? 0.6 : 0.25), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    )
+                    .padding(.horizontal, 2)
+            }
+
+            ForEach(items) { item in
+                StatusItemRow(item: item, model: model)
+                    .id(item.id)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.accentColor.opacity(targeted.value ? 0.12 : 0))
+        )
+        .onDrop(of: [UTType.text], isTargeted: keepVisible == nil ? nil : $targeted.value) { providers in
+            guard let keepVisible, let provider = providers.first else { return false }
+            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let id = object as? String else { return }
+                DispatchQueue.main.async {
+                    guard let item = model.items.first(where: { $0.id == id }) else { return }
+                    model.setKeptVisible(item, keepVisible)
+                }
+            }
+            return true
+        }
+    }
+}
+
 // MARK: - Rows
 
 private struct StatusItemRow: View {
     let item: StatusBarItem
-    let isPinned: Bool
-    let isSelected: Bool
     @ObservedObject var model: AppModel
+
+    private var isSelected: Bool { model.selectedID == item.id }
+    private var isMoving: Bool { model.movingID == item.id }
+    private var isPinned: Bool { model.isPinned(item) }
+    private var isKeptVisible: Bool { model.isKeptVisible(item) }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -210,14 +284,19 @@ private struct StatusItemRow: View {
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
-                .frame(width: 26, height: 26)
+                .frame(width: 22, height: 22)
+                .opacity(isMoving ? 0.4 : 1)
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 0) {
                 Text(item.title)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(isSelected ? Color.white : Color.primary)
                     .lineLimit(1)
-                if !item.subtitle.isEmpty {
+                if isMoving {
+                    Text(isKeptVisible ? "正在收进 NBar…" : "正在放到菜单栏上…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary)
+                } else if !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary)
@@ -227,21 +306,26 @@ private struct StatusItemRow: View {
 
             Spacer(minLength: 6)
 
-            if isPinned {
-                Image(systemName: "pin.fill")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
-            }
-            if isSelected {
-                Text("↩")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+            if isMoving {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                if isPinned, !isKeptVisible {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                        .help("已置顶")
+                }
+                if isSelected {
+                    ItemActionsButton(item: item, model: model)
+                        .frame(width: 22, height: 22)
+                }
             }
         }
         .padding(.horizontal, 8)
         .frame(height: PanelMetrics.rowHeight)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(isSelected ? Color.accentColor : Color.clear)
         )
         .contentShape(Rectangle())
@@ -249,73 +333,248 @@ private struct StatusItemRow: View {
             if hovering { model.selectedID = item.id }
         }
         .onTapGesture { model.open(item) }
-        .contextMenu {
-            Button("打开菜单") { model.open(item) }
-            Button("打开 \(item.ownerName)") { model.activateApplication(for: item) }
-            Divider()
-            Button(isPinned ? "取消置顶" : "置顶") { model.togglePinned(item) }
+        // A right click does what it would do on the icon itself.
+        .overlay(RightClickCatcher { model.open(item, secondary: true) })
+        .onDrag {
+            NSItemProvider(object: item.id as NSString)
         }
+        .disabled(model.movingID != nil && !isMoving)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityHint("打开 \(item.title) 的菜单")
+        .accessibilityIdentifier("row.\(item.id)")
+        .accessibilityHint("打开 \(item.ownerName) 的菜单")
+        .accessibilityAction(named: "打开右键菜单") { model.open(item, secondary: true) }
+        .accessibilityAction(named: "打开应用") { model.activateApplication(for: item) }
+        .accessibilityAction(named: isPinned ? "取消置顶" : "置顶") { model.togglePinned(item) }
+        .modifier(MoveActions(item: item, model: model))
     }
 }
 
-// MARK: - Settings
-
-struct SettingsMenu: View {
+/// VoiceOver actions for moving an item, only while NBar is collapsing.
+private struct MoveActions: ViewModifier {
+    let item: StatusBarItem
     @ObservedObject var model: AppModel
 
-    var body: some View {
-        Menu {
-            if model.hiderState != .unsupported {
-                Toggle("收起原状态栏图标", isOn: Binding(
-                    get: { model.hidesOriginalItems },
-                    set: { _ in model.toggleHidesOriginalItems() }
-                ))
+    func body(content: Content) -> some View {
+        if model.isCollapsing {
+            content.accessibilityAction(named: model.isKeptVisible(item) ? "收进 NBar" : "放到菜单栏上") {
+                model.setKeptVisible(item, !model.isKeptVisible(item))
             }
-            Toggle("开机自动启动", isOn: Binding(
-                get: { model.launchesAtLogin },
-                set: { _ in model.toggleLaunchAtLogin() }
-            ))
-            Divider()
-            Button("刷新列表") { model.refresh() }
-            Button("辅助功能设置…") { model.openPrivacySettings() }
-            Divider()
-            Button("关于 NBar") { model.showAbout() }
-            Button("退出 NBar") { NSApplication.shared.terminate(nil) }
-                .keyboardShortcut("q")
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
+        } else {
+            content
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("设置")
+    }
+}
+
+/// NBar's own actions for an item, in a native menu behind the ⋯ button.
+private struct ItemActionsButton: NSViewRepresentable {
+    let item: StatusBarItem
+    @ObservedObject var model: AppModel
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: "", target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
+        button.isBordered = false
+        button.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "更多操作")
+        button.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        button.contentTintColor = .white
+        button.toolTip = "更多操作"
+        button.setAccessibilityIdentifier("actions")
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.item = item
+        context.coordinator.model = model
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(item: item, model: model) }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var item: StatusBarItem
+        var model: AppModel
+
+        init(item: StatusBarItem, model: AppModel) {
+            self.item = item
+            self.model = model
+        }
+
+        @objc func showMenu(_ sender: NSButton) {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            add(menu, "打开菜单", symbol: "filemenu.and.selection") { $0.model.open($0.item) }
+            add(menu, "打开右键菜单", symbol: "contextualmenu.and.cursorarrow") { $0.model.open($0.item, secondary: true) }
+            add(menu, "打开 \(item.ownerName)", symbol: "macwindow") { $0.model.activateApplication(for: $0.item) }
+            menu.addItem(.separator())
+            if model.isCollapsing {
+                let kept = model.isKeptVisible(item)
+                add(menu, kept ? "收进 NBar" : "放到菜单栏上", symbol: kept ? "tray.and.arrow.down" : "menubar.arrow.up.rectangle") {
+                    $0.model.setKeptVisible($0.item, !kept)
+                }
+            }
+            if !model.isKeptVisible(item) {
+                let pinned = model.isPinned(item)
+                add(menu, pinned ? "取消置顶" : "在 NBar 中置顶", symbol: pinned ? "pin.slash" : "pin") { $0.model.togglePinned($0.item) }
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        }
+
+        private func add(_ menu: NSMenu, _ title: String, symbol: String, action: @escaping (Coordinator) -> Void) {
+            let entry = ClosureMenuItem(title: title) { [weak self] in
+                guard let self else { return }
+                action(self)
+            }
+            entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            menu.addItem(entry)
+        }
+    }
+}
+
+/// A menu item that runs a closure.
+final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, keyEquivalent: String = "", handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: keyEquivalent)
+        target = self
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    @objc private func run() { handler() }
+}
+
+/// Catches right clicks on a SwiftUI view without blocking left clicks,
+/// hovering, scrolling or dragging.
+private struct RightClickCatcher: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> CatcherView {
+        let view = CatcherView()
+        view.action = action
+        return view
+    }
+
+    func updateNSView(_ view: CatcherView, context: Context) {
+        view.action = action
+    }
+
+    final class CatcherView: NSView {
+        var action: (() -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            // Claim the click only while a right mouse button is going down.
+            guard let type = NSApp.currentEvent?.type, type == .rightMouseDown else { return nil }
+            return super.hitTest(point)
+        }
+
+        override func rightMouseDown(with event: NSEvent) {
+            action?()
+        }
     }
 }
 
 // MARK: - Supporting views
 
-private struct HintCard: View {
-    let text: String
+private struct PlacementBanner: View {
+    let title: String
+    let message: String
+    let actionTitle: String?
+    @ObservedObject var model: AppModel
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "hand.point.up.left.fill")
-                .font(.system(size: 12))
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "arrow.left.and.right.square")
+                .font(.system(size: 16))
                 .foregroundStyle(Color.accentColor)
-            Text(text)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.primary.opacity(0.85))
-                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let actionTitle {
+                    Button {
+                        model.placeNBarIcon()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.isPlacingNBar { ProgressView().controlSize(.mini) }
+                            Text(model.isPlacingNBar ? "正在放置…" : actionTitle)
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isPlacingNBar)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("placeNBar")
+                }
+            }
+            Spacer(minLength: 0)
         }
         .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+}
+
+private struct ToastView: View {
+    let toast: AppModel.Toast
+
+    private var symbol: String {
+        switch toast.style {
+        case .success: "checkmark.circle.fill"
+        case .info: "info.circle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var tint: Color {
+        switch toast.style {
+        case .success: .green
+        case .info: .accentColor
+        case .warning: .orange
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+            Text(toast.message)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.primary.opacity(0.08)))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("toast")
+    }
+}
+
+private struct HeaderButton: View {
+    let symbol: String
+    let help: String
+    let action: () -> Void
+    @StateObject private var hovering = ViewState(false)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 26)
+                .background(Color.primary.opacity(hovering.value ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering.value = $0 }
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -372,83 +631,32 @@ struct BrandBadge: View {
     }
 }
 
-// MARK: - Permission onboarding
-
-private struct PermissionView: View {
+/// Shown in the panel until Accessibility is granted. The steps live in the
+/// onboarding window.
+private struct PermissionNeededView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                SettingsMenu(model: model)
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 10)
-
-            BrandBadge(size: 64)
-                .padding(.top, 6)
-
-            Text("欢迎使用 NBar")
-                .font(.system(size: 17, weight: .semibold))
-                .padding(.top, 16)
-            Text("把菜单栏图标收进一个竖向列表，\n刘海再也挡不住。")
+            Spacer(minLength: 20)
+            BrandBadge(size: 52)
+            Text("NBar 需要辅助功能权限")
+                .font(.system(size: 15, weight: .semibold))
+                .padding(.top, 14)
+            Text("用来读取和打开菜单栏图标。数据只在这台 Mac 上处理。")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .lineSpacing(2)
-                .padding(.top, 6)
-
-            VStack(alignment: .leading, spacing: 10) {
-                StepRow(number: 1, text: "点击下方按钮，打开“辅助功能”设置")
-                StepRow(number: 2, text: "打开 NBar 的开关")
-                StepRow(number: 3, text: "回到这里，NBar 会自动继续")
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-
-            Button {
-                model.requestPermission()
-            } label: {
-                Text("打开辅助功能设置")
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 30)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-
-            Text("NBar 只用辅助功能读取和点击菜单栏图标，数据不会离开这台 Mac。")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-                .padding(.top, 12)
-
-            Spacer(minLength: 12)
+                .padding(.horizontal, 30)
+                .padding(.top, 5)
+            Button("开始设置") { model.showOnboarding?() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .padding(.top, 16)
+                .accessibilityIdentifier("startSetup")
+            Spacer(minLength: 20)
         }
-    }
-}
-
-private struct StepRow: View {
-    let number: Int
-    let text: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text("\(number)")
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .frame(width: 18, height: 18)
-                .background(Color.accentColor, in: Circle())
-            Text(text)
-                .font(.system(size: 12))
-        }
+        .frame(maxWidth: .infinity)
     }
 }
 
