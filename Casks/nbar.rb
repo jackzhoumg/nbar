@@ -3,8 +3,8 @@
 #   brew tap jackzhoumg/nbar https://github.com/jackzhoumg/nbar
 #   brew install --cask nbar
 cask "nbar" do
-  version "1.0.0"
-  sha256 :no_check
+  version "1.1.0"
+  sha256 "e9827911a7f977b4aa33ff2a31bc060d37e5e25564b164462c1a6ff9668aa337"
 
   url "https://github.com/jackzhoumg/nbar/releases/download/v#{version}/NBar-#{version}.zip"
   name "NBar"
