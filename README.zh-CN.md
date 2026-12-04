@@ -44,6 +44,7 @@ NBar 换了个方向。所有第三方图标收进一个竖向列表，从菜单
 
 ```bash
 brew tap jackzhoumg/nbar https://github.com/jackzhoumg/nbar
+brew trust jackzhoumg/nbar
 brew install --cask nbar
 ```
 

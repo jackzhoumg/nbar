@@ -45,6 +45,7 @@ Every MacBook with a notch has the same quiet bug: once you run enough apps, the
 
 ```bash
 brew tap jackzhoumg/nbar https://github.com/jackzhoumg/nbar
+brew trust jackzhoumg/nbar
 brew install --cask nbar
 ```
 

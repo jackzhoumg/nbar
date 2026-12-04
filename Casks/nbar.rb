@@ -1,6 +1,7 @@
 # Homebrew cask for NBar. The release workflow updates version and sha256.
 #
 #   brew tap jackzhoumg/nbar https://github.com/jackzhoumg/nbar
+#   brew trust jackzhoumg/nbar
 #   brew install --cask nbar
 cask "nbar" do
   version "1.1.0"
