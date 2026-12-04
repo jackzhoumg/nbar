@@ -71,6 +71,24 @@ final class OverflowShield {
         }
     }
 
+    /// Shows the shield filling `frame` (Cocoa screen coordinates), as a
+    /// capsule with the mark and an optional count.
+    func show(filling frame: CGRect, badge: String?) {
+        let target = NSRect(
+            x: frame.minX.rounded(),
+            y: (frame.midY - 12).rounded(),
+            width: max(32, frame.width.rounded()),
+            height: 24
+        )
+        shieldView.badge = badge
+        if panel.frame != target {
+            panel.setFrame(target, display: true)
+        }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
     func hide() {
         if panel.isVisible { panel.orderOut(nil) }
     }
@@ -84,6 +102,10 @@ private final class ShieldView: NSView {
     var onClick: (() -> Void)?
     var onRightClick: (() -> Void)?
     var isActive = false { didSet { markView.isActive = isActive } }
+    var badge: String? {
+        get { markView.badge }
+        set { markView.badge = newValue }
+    }
 
     private let background: NSView
     private let markView = MarkView()
@@ -137,6 +159,8 @@ private final class ShieldView: NSView {
 
 private final class MarkView: NSView {
     var isActive = false { didSet { needsDisplay = true } }
+    /// Text after the mark, such as the number of collapsed icons.
+    var badge: String? { didSet { if badge != oldValue { needsDisplay = true } } }
 
     override var isOpaque: Bool { false }
 
@@ -146,9 +170,26 @@ private final class MarkView: NSView {
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 11, yRadius: 11).fill()
         }
         let markSize: CGFloat = 15
+        let text = badge.map {
+            NSAttributedString(string: $0, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.labelColor
+            ])
+        }
+        let gap: CGFloat = 5
+        let textWidth = text.map { ceil($0.size().width) } ?? 0
+        let contentWidth = markSize + (text == nil ? 0 : gap + textWidth)
+        // Center the mark and count; drop the count when it does not fit.
+        let showsText = text != nil && contentWidth + 12 <= bounds.width
+        let width = showsText ? contentWidth : markSize
+        let originX = (bounds.midX - width / 2).rounded()
         BrandMark.draw(
-            in: NSRect(x: bounds.midX - markSize / 2, y: bounds.midY - markSize / 2, width: markSize, height: markSize),
+            in: NSRect(x: originX, y: bounds.midY - markSize / 2, width: markSize, height: markSize),
             color: .labelColor
         )
+        if showsText, let text {
+            let size = text.size()
+            text.draw(at: NSPoint(x: originX + markSize + gap, y: (bounds.midY - size.height / 2).rounded()))
+        }
     }
 }

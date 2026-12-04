@@ -530,15 +530,22 @@ final class MenuBarHider {
         for (id, mark) in marks where frames[id] == nil {
             mark.hide()
         }
+        // NBar's item has the width it needs on the collapsing display, which
+        // shows as blank space elsewhere. Fill that space with a capsule that
+        // reads as NBar's button: the mark and how many icons it holds.
+        let collapsed = snapshot.containers.filter { container in
+            !container.isDrawn && container.owner.map { $0 != ProcessInfo.processInfo.processIdentifier } ?? false
+        }.count
+        let badge = collapsed > 0 ? "\(collapsed)" : nil
         for (id, itemFrame) in frames {
             let mark = marks[id] ?? makeMark(for: id)
-            let markFrame = CGRect(x: itemFrame.maxX - 30, y: itemFrame.minY, width: 22, height: itemFrame.height)
-            mark.show(over: Self.cocoaFrame(fromAX: markFrame, primaryScreenHeight: MenuBarDisplay.primaryHeight))
+            let capsule = itemFrame.insetBy(dx: 3, dy: 0)
+            mark.show(filling: Self.cocoaFrame(fromAX: capsule, primaryScreenHeight: MenuBarDisplay.primaryHeight), badge: badge)
         }
     }
 
     private func makeMark(for id: CGDirectDisplayID) -> OverflowShield {
-        let mark = OverflowShield(showsBackground: false)
+        let mark = OverflowShield(showsBackground: true)
         mark.passesClicksThrough = true
         marks[id] = mark
         return mark
